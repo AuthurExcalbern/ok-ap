@@ -63,6 +63,7 @@ from src.image.shiny_views import ShinyLayout
 from src.patches import cascade_dropdown_patch
 from src.route import store as route_storage
 from src.route.base_scheduler import BaseScheduler, RoutePause
+from src.route.collect_scheduler import CollectScheduler
 from src.route.default_scheduler import DefaultScheduler, PointResult
 from src.route.navigation import (
     FlightControl,
@@ -169,7 +170,7 @@ META = {"shiny": {"name": "自定义", "scheduler": Local}}
         (folder / "helper.py").touch()
         self.route.meta_file.unlink()
         route = self.store.load(self.route.directory.name)
-        self.assertEqual(route_labels(route), {"shiny": "刷闪"})
+        self.assertEqual(route_labels(route), {"shiny": "刷闪", "collect": "收集"})
         self.assertFalse((route.directory / "helper.py").exists())
         route.meta_file.write_text(TWO_TYPES, encoding="utf-8")
         self.assertEqual(route_labels(self.store.load(route.directory.name))["walk"], "Walk")
@@ -370,19 +371,28 @@ META = {"name": "观察", "scheduler": lambda task, route: Observer(task, route)
         route = self.store.save_segment(self.route, 0, self.segment, options={"actions": ["visit"]})
         segment = route.directory / "0001.jsonl"
         original = segment.read_bytes()
+        # A private single-type meta.py must stay single-type after an upgrade.
+        route.meta_file.write_text(
+            "from src.route.shiny_scheduler import ShinyScheduler\n"
+            'META = {"shiny": {"name": "刷闪", "scheduler": ShinyScheduler}}\n',
+            encoding="utf-8",
+        )
         tab = self.manager()
         tab.show()
         app.processEvents()
         self.assertFalse(tab.route_type.isVisible())
         with route.meta_file.open("a", encoding="utf-8") as stream:
-            stream.write('\nMETA["walk"] = {"name": "Walk", "scheduler": DefaultScheduler}\n')
+            stream.write(
+                "from src.route.collect_scheduler import CollectScheduler\n"
+                'META["collect"] = {"name": "收集", "scheduler": CollectScheduler}\n'
+            )
         with patch.object(tab, "isActiveWindow", return_value=True):
             tab.changeEvent(QEvent(QEvent.Type.ActivationChange))
         self.assertTrue(tab.route_type.isVisible())
-        tab.route_type.setCurrentIndex(tab.route_type.findData("walk"))
+        tab.route_type.setCurrentIndex(tab.route_type.findData("collect"))
         tab.route_type.activated.emit(tab.route_type.currentIndex())
         changed = self.store.load(route.directory.name)
-        self.assertEqual(changed.type_id, "walk")
+        self.assertEqual(changed.type_id, "collect")
         self.assertEqual(changed.points, route.points)
         self.assertEqual(segment.read_bytes(), original)
         self.assertEqual(self.store.set_type(changed, "shiny"), route)
@@ -1072,8 +1082,9 @@ META = {"walk": {"name": "Walk", "scheduler": CustomScheduler}}
         tab.show()
         app.processEvents()
         dialog = _NewRouteDialog(tab)
-        self.assertEqual(dialog.route_type.count(), 1)
+        self.assertEqual(dialog.route_type.count(), 2)
         self.assertEqual(dialog.route_type.currentText(), "刷闪")
+        self.assertEqual(dialog.route_type.itemText(dialog.route_type.findData("collect")), "收集")
         dialog.setParent(None)
         dialog.deleteLater()
         task = tab.route_task
@@ -1095,6 +1106,7 @@ META = {"walk": {"name": "Walk", "scheduler": CustomScheduler}}
             dialog.name_edit.setText("  ")
             states.append(dialog.ok_button.isEnabled())
             dialog.name_edit.setText(" 南线 ")
+            dialog.route_type.setCurrentIndex(dialog.route_type.findData("collect"))
             dialog.ok_button.click()
 
         QTimer.singleShot(0, fill_dialog)
@@ -1104,8 +1116,8 @@ META = {"walk": {"name": "Walk", "scheduler": CustomScheduler}}
         self.assertEqual(task._manual_frame.call_count, 2)
         task.get_player_position.assert_not_called()
         self.assertEqual((tab.route.name, tab.route.waypoint_id), ("南线", 1001005))
-        self.assertEqual(tab.route.type_id, "shiny")
-        self.assertEqual(route_labels(tab.route), {"shiny": "刷闪"})
+        self.assertEqual(tab.route.type_id, "collect")
+        self.assertEqual(route_labels(tab.route), {"shiny": "刷闪", "collect": "收集"})
         self.assertEqual(tab.phase, "idle")
         tab.close()
 
@@ -2960,6 +2972,39 @@ class TestRouteSubroutes(unittest.TestCase):
         removed = self.store.remove_subroute(imported, 1)
         self.assertEqual(len(removed.subroutes), 3)
         self.assertFalse((imported.directory / "subroutes" / imported.subroutes[1].id).exists())
+
+    def test_collect_only_on_full_run_and_land_in_the_current_subroute(self):
+        merged = self.store.merge("采集两地", [self.r1.directory.name, self.r2.directory.name], type_id="collect")
+        flight = (self.seg2b[0], RoutePose(self.seg2b[1].xz, True, scene=b"sky"))
+        merged = self.store.save_segment(merged, 1, flight, subroute=1)
+        task = RunRouteTask(Mock(), SimpleNamespace(tr=str))
+        task.info_set = Mock()
+        task.teleport_to = Mock()
+        task.replay_segment = Mock()
+        task.loop = Mock(return_value=range(1))
+        task._set_mounted = Mock(return_value=True)
+        task._landed = Mock()
+        task._can_drive = Mock(return_value=True)
+        with (
+            patch("src.route.navigation.capture_manual_frame", return_value=object()),
+            patch("src.route.shiny_scheduler.ShinyConfirmation", side_effect=AssertionError("shiny check")),
+            patch("src.route.shiny_scheduler.ShinyRouteCombat", side_effect=AssertionError("combat")),
+            patch.object(CollectScheduler, "_collect") as collect,
+        ):
+            task.preview_segment(merged, 1, subroute=1)
+            task.replay_segment.assert_called_once_with(merged, 2, flight)
+            collect.assert_not_called()
+            task._set_mounted.assert_not_called()
+            task.replay_segment.reset_mock()
+            task.run_route(merged)
+        self.assertEqual(task.teleport_to.call_args_list, [call(100000, 1000003), call(200000, 2000001)])
+        self.assertEqual([c.args[1] for c in task.replay_segment.call_args_list], [0, 1, 2])
+        self.assertEqual(task._set_mounted.call_args_list, [call(False)] * 3)
+        task._landed.assert_called_once()
+        locator = task._landed.call_args.args[0]
+        self.assertEqual(locator.area.id, self.area2.id)
+        self.assertEqual(locator.position, flight[-1].xz)
+        self.assertEqual(collect.call_count, 3)
 
     def test_multi_subroute_scheduler_teleports_retries_only_active_subroute_and_runs_custom_meta(self):
         merged = self.store.merge("双图合集", [self.r1.directory.name, self.r2.directory.name], type_id="shiny")

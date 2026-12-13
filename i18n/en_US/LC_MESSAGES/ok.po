@@ -630,6 +630,15 @@ msgstr "Route"
 msgid "路线类型"
 msgstr "Route type"
 
+msgid "收集"
+msgstr "Gathering"
+
+msgid "缺少收集所需的 F 键提示模板。"
+msgstr "The F prompt template required for gathering is missing."
+
+msgid "收集超时。请检查当前途径点的 F 提示和游戏画面。"
+msgstr "Gathering timed out. Check the F prompt and game screen at the current waypoint."
+
 msgid "刷闪"
 msgstr "Shiny hunt"
 

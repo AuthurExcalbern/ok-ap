@@ -630,6 +630,15 @@ msgstr "路線"
 msgid "路线类型"
 msgstr "路線類型"
 
+msgid "收集"
+msgstr "收集"
+
+msgid "缺少收集所需的 F 键提示模板。"
+msgstr "缺少收集所需的 F 鍵提示範本。"
+
+msgid "收集超时。请检查当前途径点的 F 提示和游戏画面。"
+msgstr "收集逾時。請檢查目前途經點的 F 提示和遊戲畫面。"
+
 msgid "刷闪"
 msgstr "刷閃"
 

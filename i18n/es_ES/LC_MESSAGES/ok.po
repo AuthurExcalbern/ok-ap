@@ -630,6 +630,15 @@ msgstr "Ruta"
 msgid "路线类型"
 msgstr "Tipo de ruta"
 
+msgid "收集"
+msgstr "Recolección"
+
+msgid "缺少收集所需的 F 键提示模板。"
+msgstr "Falta la plantilla del indicador de la tecla F necesaria para la recolección."
+
+msgid "收集超时。请检查当前途径点的 F 提示和游戏画面。"
+msgstr "Se agotó el tiempo de recolección. Comprueba el indicador de la tecla F y la pantalla del juego en el punto actual."
+
 msgid "刷闪"
 msgstr "Búsqueda de variocolor"
 
