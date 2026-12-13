@@ -1374,8 +1374,8 @@ uv run python main_debug.py    # Debug（更多日志、overlay、热重载）
 - 发版流程：`.github/workflows/release.yml`，
   支持手动触发 `workflow_dispatch`（提供主版本/次版本/补丁版本递增选项，
   自动给主分支 HEAD 打 tag），也支持直接推送 tag（`v*`）。
-  单个工作流全自动完成版本计算、打 tag、测试、同步更新仓库、
-  用 pyappify 打包并发布 Release。
+  发布工作流自动计算版本、打 tag、同步更新仓库、用 pyappify 打包并发布 Release。
+  提交到 `main` 的 PR 由 `.github/workflows/pr-test.yml` 运行单元测试，发布时不再重复运行。
 
 - 更新仓库同步仍在 Windows 上运行：checkout 前为工作区及其父目录启用
   NTFS 大小写敏感。checkout 后通过 `GITHUB_ENV` 为后续 Git 子进程强制
@@ -1398,7 +1398,7 @@ uv run python main_debug.py    # Debug（更多日志、overlay、热重载）
   重建时覆盖同名构建产物。
 
 - **`requirements.txt` 是 `pyproject.toml` + `uv.lock` 的派生产物，不要手改**。
-  依赖变更后运行以下命令重新生成。CI 会用同一脚本的 `--check` 选项核对结果。
+  依赖变更后运行以下命令重新生成。PR 工作流会用同一脚本的 `--check` 选项核对结果。
 
     ```bash
     uv run --locked python scripts/release/gen_release_requirements.py
