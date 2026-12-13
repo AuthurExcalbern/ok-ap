@@ -125,6 +125,9 @@ msgstr "Cosecha los cultivos y recoge los Kibo que han nacido. Puedes activar la
 msgid "在「自动买种子」任务中勾选种子。每种买到当日上限，未勾选时跳过。"
 msgstr "Elige las semillas en la tarea «Comprar semillas». Se comprará cada tipo hasta el límite diario. Si no eliges ninguna, se omitirá la tienda."
 
+msgid "未能确认孵化领取结果。"
+msgstr "No se pudo confirmar si se recogió el Kibo recién nacido."
+
 msgid "未找到自动买种子任务"
 msgstr "No se encontró la tarea «Comprar semillas»."
 

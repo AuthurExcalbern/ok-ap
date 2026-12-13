@@ -125,6 +125,9 @@ msgstr "Harvest crops and collect hatched Kibo. You can enable seed purchases in
 msgid "在「自动买种子」任务中勾选种子。每种买到当日上限，未勾选时跳过。"
 msgstr "Select seeds in the “Buy seeds” task. Each selected seed is bought up to its daily limit. If none are selected, the shop is skipped."
 
+msgid "未能确认孵化领取结果。"
+msgstr "Could not confirm that the hatched Kibo was collected."
+
 msgid "未找到自动买种子任务"
 msgstr "Could not find the “Buy seeds” task."
 
