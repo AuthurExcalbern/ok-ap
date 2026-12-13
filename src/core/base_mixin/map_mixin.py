@@ -104,6 +104,9 @@ class MapMixin(TaskMixinBase):
         for frame in self.loop(time_out=9, raise_if_time_out=False):
             if frame is None:
                 continue
+            if self.is_loading_screen(frame):
+                # A previous travel request can still be loading when the route retries.
+                return self._wait_arrival_hud()
             if self._map_hud(frame):
                 return
             if (
@@ -203,6 +206,8 @@ class MapMixin(TaskMixinBase):
         try:
             self._open_player_map()
             position = self._read_map_position()
+        except MapArrivalTimeout:
+            raise
         except MapUnavailableError:
             with suppress(MapUnavailableError):
                 self._return_map_hud()
@@ -211,13 +216,16 @@ class MapMixin(TaskMixinBase):
             self._return_map_hud()
             return position
 
-    def _wait_arrival_hud(self):
+    def _wait_arrival_hud(self, *, after_click=0.0):
+        # Keep the post-click delay inside the arrival wait. Route tasks also capture frames during sleep().
+        check_after = self.active_time() + after_click
         since = None
         for frame in self.loop(time_out=65, raise_if_time_out=False):
-            if frame is not None and self._map_hud(frame) and not self.is_loading_screen(frame):
+            now = self.active_time()
+            if now >= check_after and frame is not None and self._map_hud(frame) and not self.is_loading_screen(frame):
                 if since is None:
-                    since = self.active_time()
-                if self.active_time() - since >= 1.0:
+                    since = now
+                if now - since >= 1.0:
                     return
             else:
                 since = None
@@ -245,11 +253,11 @@ class MapMixin(TaskMixinBase):
                     match=self.lang.example.matchers_for_all_locales("confirm_button"),
                 )
                 if confirm:
-                    self.click(confirm[0], after_sleep=0.5)
+                    self.click(confirm[0])
                     break
         else:
             raise MapUnavailableError("The enter-home confirmation was unavailable")
-        self._wait_arrival_hud()
+        self._wait_arrival_hud(after_click=0.5)
         self._open_player_map()
         return self._await_view(home)
 
@@ -442,7 +450,7 @@ class MapMixin(TaskMixinBase):
             if not self._map_hud(frame):
                 raise MapUnavailableError("Home interaction HUD is not visible")
             if choice := self._map_text(frame, key, MARKER_LIST):
-                self.click_with_alt(choice[0], after_sleep=0.55)
+                self.click_with_alt(choice[0])
                 return None
             sign = min(
                 (p for p in area.waypoints if p.category == "home_roadsign"),
@@ -486,15 +494,19 @@ class MapMixin(TaskMixinBase):
             if point.category == "home_roadsign":
                 if already_there := self._use_home_roadsign(area, point):
                     return already_there
+                self._wait_arrival_hud(after_click=0.55)
             else:
                 button = self._select_waypoint(area, point)
-                self.click(button, after_sleep=0.6)
-            self._wait_arrival_hud()
+                self.click(button)
+                self._wait_arrival_hud(after_click=0.6)
             position = self.get_player_position()
             arrived = map_catalog()[position.area_id]
             if arrived.scene_id != point.target_scene_id or math.dist((position.x, position.z), point.spawn_xz) > 3:
                 raise MapUnavailableError(f"Arrival at waypoint {point.id} did not match its spawn")
             return position
+        except MapArrivalTimeout:
+            # Cleanup must not start another loading wait or mask the timeout with a capture failure.
+            raise
         except MapUnavailableError:
             # Keep the original diagnosis even if a transient overlay also prevents cleanup.
             with suppress(MapUnavailableError):
