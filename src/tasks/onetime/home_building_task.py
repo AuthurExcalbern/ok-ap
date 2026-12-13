@@ -34,16 +34,27 @@ class HomeBuildingTask(BaseGameTask):
     MAX_BUILDINGS: int
     building_feature: FeatureList
 
+    def _production_queue_visible(self, frame) -> bool:
+        """用队列折角确认当前帧仍是建筑详情页。"""
+        return (
+            frame is not None
+            and self.find_one(
+                FeatureList.home_production_queue,
+                box=self.box_of_screen(0.175, 0.65, 0.26, 0.81),
+                threshold=0.8,
+                frame=frame,
+            )
+            is not None
+        )
+
     def wait_building_open(self, pre_action=None) -> None:
         """等待普通布局或锻造铺的生产队列出现。
 
         Args:
             pre_action: 每次检查前执行的操作。
         """
-        self.wait_feature(
-            FeatureList.home_production_queue,
-            box=self.box_of_screen(0.175, 0.65, 0.26, 0.81),
-            threshold=0.8,
+        self.wait_until(
+            lambda: self._production_queue_visible(self.frame),
             time_out=10,
             pre_action=pre_action,
             raise_if_not_found=True,
