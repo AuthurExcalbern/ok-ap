@@ -22,6 +22,7 @@ Python 模块文件统一用 `snake_case.py`，`tests/` 中的测试文件用 `t
 | `src/core/detector/` | **识别层**：把四类识别源（模板 / YOLO / OCR / 按钮）归一成统一判据 `Hit` / `Detector`，供 Action 生命周期编排使用 |
 | `src/core/config_migration.py` | 配置键迁移工具（改键名时使用，防丢用户配置） |
 | `src/core/game_window.py` | 定位游戏窗口，手动截图前后核对捕获目标，仅在子会话内处理截图焦点 |
+| `src/core/gathering.py` | 自动收集和路线收集共用的 F 提示定位、选中行图标与名称检查 |
 | `src/core/user_data.py` | 角色模板、战斗方案、路线及其调度配置、路线方案、账号覆盖、按键映射和日常汇总的持久化路径 |
 | `src/core/local_meta.py` | 路线与战斗方案共用的静态名称读取、临时 Python 包加载和清理 |
 | `src/char/` | 角色身份、专属动作 `BaseChar.do_perform()` 和切入条件 |
@@ -36,7 +37,7 @@ Python 模块文件统一用 `snake_case.py`，`tests/` 中的测试文件用 `t
 | `src/yolo/` | YOLO 模型注册（`models.py`）与 OpenVINO 推理 |
 | `src/tasks/onetime/` | 一次性任务 |
 | `src/tasks/home_orders/` | 家园订单看板、材料来源和制作队列的识别与导航，整单材料预留和多建筑排产 |
-| `src/route/` | 路线与运行方案存储、分段录制、导航回放、每条路线的配置加载与调度器（含刷闪） |
+| `src/route/` | 路线与运行方案存储、分段录制、导航回放、每条路线的配置加载与调度器（刷闪、收集） |
 | `src/patrol/` | 巡游计划存储、飞行调度、发现定位、进度快照和报告。复用路线的定位、转向、停稳和按键释放 |
 | `src/tasks/trigger/` | 触发式任务 |
 | `src/tasks/test/` | 调试/测试任务 |
@@ -312,7 +313,7 @@ GUI 读取任务发布的 `Progress` 快照。地图、报告和工坊预览共�
 「读取方案」将两项写回任务配置并刷新界面。重置任务或删除路线后，
 已保存的方案仍可读取，缺失的目录在原位置显示为「不可用」。
 
-新建时从内置模板选择类型，目前只有「刷闪」。
+新建时从内置模板选择「刷闪」或「收集」，默认选择「刷闪」。
 `RouteStore` 在新建或 V3 路线缺少 `meta.py` 时复制 `src/route/default_meta.py`，
 保留已有文件。要恢复默认配置，可先将本路线的文件改名备份，再重新打开路线管理。
 若使用额外的包或资源，请把依赖一起放入路线目录。
@@ -356,10 +357,12 @@ META = {"name": "仅第一点", "scheduler": FirstPointScheduler}
 此时按 `route.json` 的 `type` 选择调度器。
 
 ```python
+from src.route.collect_scheduler import CollectScheduler
 from src.route.shiny_scheduler import ShinyScheduler
 
 META = {
     "shiny": {"name": "刷闪", "scheduler": ShinyScheduler},
+    "collect": {"name": "收集", "scheduler": CollectScheduler},
     "first": {"name": "仅第一点", "scheduler": FirstPointScheduler},
 }
 ```
@@ -427,6 +430,22 @@ META = {"name": "到点等待", "scheduler": WaitScheduler}
 回放按顺序合并同方向的连续输入，在升降期间核对小地图位置，
 并用实机连续画面的地标变化检查长时间升降。已有的五项 V3 记录没有计时，
 回放会按采样数估算悬停升降时间。地图只提供水平坐标，因此无法直接测量绝对高度。
+
+#### 固定路线收集
+
+`src/route/collect_scheduler.py` 中的 `CollectScheduler` 复用
+`DefaultScheduler` 的传送和分段导航。只有整条运行才会调用 `on_point`。
+到点先下坐骑，飞行路段还会用当前子路线的区域和终点确认落地。
+收集不注册闪光检测，也不调用索敌或战斗。每次按 F 前都用同一帧确认当前选中行。
+矿石的白色轮廓可能穿过 F。路线只在按键列内、且同一行有采集图标时，
+才接受匹配分数在 0.55 到 0.8 之间的提示。多个候选行同时成立时暂停按键，等下一帧再判断。
+路线支持全部采集类别，拾取时检查各语言内置的非采集名称，独立于触发任务的开关和自定义黑名单。
+
+主界面连续至少 3 帧、持续 0.75 秒没有 F 才能放行。工具动作开始时提示就可能消失，
+砍树和挖矿从最后一次按 F 起至少观察 6 秒。捡蛋后等待最多 4 秒观察延迟出现的奖励页。
+在已发出采集操作且主界面消失时，才检查 `resource_gathering.gather_result` 并关闭匹配的奖励页。
+返回后重新确认主界面和 F 状态。窗口失焦时停止输入，无法确认的交互或遮挡不计入无提示时长。
+单点收集使用 `task.loop`，45 秒活跃时间内仍未完成则抛出 `RouteNavigationError`。
 
 #### 固定路线刷闪
 
@@ -1374,8 +1393,8 @@ uv run python main_debug.py    # Debug（更多日志、overlay、热重载）
 - 发版流程：`.github/workflows/release.yml`，
   支持手动触发 `workflow_dispatch`（提供主版本/次版本/补丁版本递增选项，
   自动给主分支 HEAD 打 tag），也支持直接推送 tag（`v*`）。
-  单个工作流全自动完成版本计算、打 tag、测试、同步更新仓库、
-  用 pyappify 打包并发布 Release。
+  发布工作流自动计算版本、打 tag、同步更新仓库、用 pyappify 打包并发布 Release。
+  提交到 `main` 的 PR 由 `.github/workflows/pr-test.yml` 运行单元测试，发布时不再重复运行。
 
 - 更新仓库同步仍在 Windows 上运行：checkout 前为工作区及其父目录启用
   NTFS 大小写敏感。checkout 后通过 `GITHUB_ENV` 为后续 Git 子进程强制
@@ -1398,7 +1417,7 @@ uv run python main_debug.py    # Debug（更多日志、overlay、热重载）
   重建时覆盖同名构建产物。
 
 - **`requirements.txt` 是 `pyproject.toml` + `uv.lock` 的派生产物，不要手改**。
-  依赖变更后运行以下命令重新生成。CI 会用同一脚本的 `--check` 选项核对结果。
+  依赖变更后运行以下命令重新生成。PR 工作流会用同一脚本的 `--check` 选项核对结果。
 
     ```bash
     uv run --locked python scripts/release/gen_release_requirements.py

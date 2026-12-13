@@ -630,6 +630,15 @@ msgstr "路线"
 msgid "路线类型"
 msgstr "路线类型"
 
+msgid "收集"
+msgstr "收集"
+
+msgid "缺少收集所需的 F 键提示模板。"
+msgstr "缺少收集所需的 F 键提示模板。"
+
+msgid "收集超时。请检查当前途径点的 F 提示和游戏画面。"
+msgstr "收集超时。请检查当前途径点的 F 提示和游戏画面。"
+
 msgid "刷闪"
 msgstr "刷闪"
 
