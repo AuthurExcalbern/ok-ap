@@ -68,8 +68,31 @@ ONNX 输入为 `N×3×33×33`，保留 0 到 255 的 BGR 像素值。运行时�
   返回调用方图像坐标。指定 `box` 时在原图检测并按框中心过滤，
   指定 `conf` 时同时应用于两路。战斗用的红色锁定星标由 `has_kibo_target_lock` 识别。
 - 刷闪暂停时，`screenshots/notification/` 保存带框通知截图。
-  巡游登记新的闪光发现时写入 `screenshots/shiny/`。绘框使用检测帧的原分辨率副本，
-  发送和保存沿用项目的 UID 遮挡设置。
+  巡游登记新的闪光发现时写入 `screenshots/shiny/`。发送和保存沿用项目的 UID 遮挡设置。
+
+### 闪光标注图与还原
+
+`draw_shiny_badges(frame, badges)` 在原分辨率的 BGR 副本上向外画两道线。
+每个框线像素记录它与最近的未画线像素之间的颜色差值。相邻颜色接近时，内线偏亮、外线偏暗。
+多框相交处优先保留内线，每个像素只编码一次。UID 遮挡区不参与绘框或差值计算。
+
+保留原尺寸的无损 PNG 和该次绘框的完整坐标。按截图时间在 `logs/ok-script.log` 中查找
+`Shiny badge borders`，分辨率后的列表是原图像素坐标 `(左, 上, 右, 下)`，两端均包含。
+将整组坐标传给 `restore_shiny_badges`，也可以直接传入绘框时的同一组 `ShinyBadge`。
+
+```python
+import cv2
+
+from src.image.kibo_hunt import restore_shiny_badges
+
+# 从对应截图的日志中复制整组坐标。
+boxes = [(144, 124, 169, 151), (616, 822, 654, 864)]
+annotated = cv2.imread("annotated.png")
+restored = restore_shiny_badges(annotated, boxes)
+cv2.imwrite("restored.png", restored)
+```
+
+缩放、有损压缩或漏掉相交的框都会影响还原结果。还原只恢复框线处的画面，UID 遮挡保留。
 
 ### 野外防抖
 
