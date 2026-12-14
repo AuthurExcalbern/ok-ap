@@ -159,6 +159,32 @@ def _map_outline(image, x, y):
     return bool(np.any((outline >= 0.32) & (cv2.dilate(foot, _JITTER) >= 0.42)))
 
 
+def _bounded_edges(edges):
+    # Cap the influence of bright text and effects without amplifying flat areas.
+    return edges / np.maximum(25, np.linalg.norm(edges, axis=2, keepdims=True))
+
+
+@lru_cache(maxsize=1)
+def _field_outline_templates():
+    # The map median contains the same badge centred at (12, 15). Keep its
+    # 25 x 27 outline, excluding the map-only chevron below the gold base.
+    badge = _verifier()[2][2:29]
+    sizes = ((17, 19), (19, 21), (21, 23))
+    return tuple(_bounded_edges(cv2.resize(badge, size, interpolation=cv2.INTER_AREA)) for size in sizes)
+
+
+def _matches_field_outline(chip):
+    edges = _bounded_edges(high_pass(chip))
+    for template in _field_outline_templates():
+        h, w = template.shape[:2]
+        # Occlusion shifts the colour peak. Four pixels per axis keeps even
+        # diagonal offsets within the six-pixel field localisation tolerance.
+        patch = cv2.getRectSubPix(edges, (w + 8, h + 8), (16, 16))
+        if cv2.matchTemplate(patch, template, cv2.TM_CCOEFF_NORMED).max() >= 0.25:
+            return True
+    return False
+
+
 def _classify(image, peaks, minimap, *, mining):
     chips = np.stack([cv2.getRectSubPix(image, (33, 33), (x, y)) for x, y, _ in peaks])
     similarity = np.asarray([p[2] for p in peaks])
@@ -212,6 +238,10 @@ def _classify(image, peaks, minimap, *, mining):
             if washed.size:
                 core = chips[washed, 9:24, 11:22]
                 recovery[washed] &= (core.min(axis=3) > 235).mean(axis=(1, 2)) <= 0.40
+            # Two colour patches can belong to unrelated flowers or combat effects.
+            # A negative SVM decision needs a matching outline before CNN recovery.
+            for i in np.flatnonzero(recovery & (margin < 0)):
+                recovery[i] = _matches_field_outline(chips[i])
     if minimap and not mining:
         # Compression can hurt the SVM score while preserving the blue-to-pink
         # transition. A wing lacking both cues needs CNN review.

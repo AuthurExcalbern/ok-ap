@@ -12,6 +12,8 @@ from src.image.kibo_hunt import (
     ShinyBadge,
     ShinyConfirmation,
     confirmed_markers,
+    draw_shiny_badges,
+    restore_shiny_badges,
     special_kibo_badges,
     special_kibo_markers,
 )
@@ -111,6 +113,64 @@ class TestShinyConfirmation(unittest.TestCase):
         self.assertEqual(self.confirmation.update(self.frame.copy(), [moving, new], 1.2), (moving,))
 
 
+class TestShinyBadgeBorders(unittest.TestCase):
+    def test_flat_background_has_white_inner_and_black_outer_lines_even_at_intersections(self):
+        frame = np.full((540, 960, 4), (12, 128, 255, 77), np.uint8)
+        original = frame.copy()
+        badges = (ShinyBadge(320, 200, 19, 21, 0.99, False), ShinyBadge(335, 200, 19, 21, 0.99, False))
+
+        annotated = draw_shiny_badges(frame, iter(badges))
+        expected = original[:, :, :3].copy()
+        for x in (320, 335):
+            cv2.rectangle(expected, (x - 1, 199), (x + 20, 222), (0, 0, 0))
+        for x in (320, 335):
+            cv2.rectangle(expected, (x, 200), (x + 19, 221), (255, 255, 255))
+        np.testing.assert_array_equal(annotated, expected)
+        np.testing.assert_array_equal(frame, original)
+        np.testing.assert_array_equal(restore_shiny_badges(annotated, reversed(badges)), original[:, :, :3])
+
+    def test_signed_differences_round_trip_at_the_image_edge(self):
+        frame = np.full((540, 960, 3), 128, np.uint8)
+        frame[0, 0] = (0, 127, 255)
+        frame[11, 4] = (129, 126, 128)
+        badge = ShinyBadge(0, 0, 10, 10, 0.95, True)
+        with self.assertLogs("ok", level="INFO") as logs:
+            annotated = draw_shiny_badges(frame, [badge])
+        self.assertIn("Shiny badge borders 960x540 [(0, 0, 10, 10)]", logs.output[0])
+        np.testing.assert_array_equal(annotated[0, 0], (0, 254, 1))
+        np.testing.assert_array_equal(annotated[11, 4], (2, 3, 0))
+        np.testing.assert_array_equal(restore_shiny_badges(annotated, [(0, 0, 10, 10)]), frame)
+
+    def test_png_round_trip_with_scaled_overlapping_and_clipped_borders(self):
+        frame = np.random.default_rng(30).integers(0, 256, (1080, 1920, 3), dtype=np.uint8)
+        badges = (ShinyBadge(939, 520, 19, 21, 0.9, False), ShinyBadge(946, 519, 12.5, 13.5, 0.9, True))
+        annotated = draw_shiny_badges(frame, badges)
+        self.assertFalse(np.array_equal(annotated, frame))
+        ok, png = cv2.imencode(".png", annotated)
+        self.assertTrue(ok)
+        saved = cv2.imdecode(png, cv2.IMREAD_COLOR)
+        assert saved is not None
+        np.testing.assert_array_equal(restore_shiny_badges(saved, badges), frame)
+        np.testing.assert_array_equal(saved, annotated)
+
+    def test_masking_uid_cannot_change_nearby_strokes_or_their_restoration(self):
+        from src.config import config
+
+        mask_uid = config["screenshot_processor"]
+        frame = np.full((540, 960, 3), (30, 90, 180), np.uint8)
+        masked = mask_uid(frame.copy())
+        badges = [ShinyBadge(80, 510, 19, 21, 0.99, False)]
+        saved = mask_uid(draw_shiny_badges(frame, badges))
+        np.testing.assert_array_equal(saved, draw_shiny_badges(masked, badges))
+        np.testing.assert_array_equal(restore_shiny_badges(saved, badges), masked)
+
+    def test_no_badges_leave_a_clean_copy(self):
+        frame = np.full((32, 48, 3), 55, np.uint8)
+        annotated = draw_shiny_badges(frame, [])
+        self.assertFalse(np.shares_memory(frame, annotated))
+        np.testing.assert_array_equal(annotated, frame)
+
+
 class TestShinyDetector(unittest.TestCase):
     def test_minimap_and_field_each_report_only_the_shiny_beside_an_egg(self):
         # Original held-out flight screenshot. Both views contain a badge and an ordinary egg.
@@ -205,6 +265,33 @@ class TestShinyDetector(unittest.TestCase):
         insert(frame, "shiny_false_light_column", 431, 422)
         self.assertEqual(shiny_detector().detect(frame, threshold=0), [])
         self.assertEqual(list(special_kibo_badges(frame)), [])
+
+    def test_field_recovery_rejects_lookalikes_before_cnn_review(self):
+        # Only the interiors of the notification boxes, without the green strokes.
+        # Several of these passed the CNN even though the SVM rejected the shape.
+        detector = ShinyDetector()
+        for name, x, y in (
+            ("combat_glow", 882, 572),
+            ("edge_glow", 1880, 780),
+            ("overlapping_flowers", 792, 848),
+            ("costume_trim", 958, 872),
+            ("purple_stem", 1062, 814),
+            ("elite_label", 984, 270),
+        ):
+            with self.subTest(name=name), patch.object(detector, "_review", wraps=detector._review) as review:
+                frame = np.zeros((1080, 1920, 3), np.uint8)
+                insert(frame, f"shiny_false_{name}", x, y)
+                self.assertEqual(detector.detect(frame, threshold=0), [])
+                review.assert_not_called()
+
+    def test_field_recovery_keeps_the_exposed_outline_below_an_occlusion(self):
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        insert(frame, "shiny_gold_ring", 732, 808)
+        view = ShinyLayout(1920, 1080).field_view(frame)
+        # Cover both ears. The SVM margin drops below zero but the body and foot remain.
+        view[431:439, 394:413] = (64, 105, 110)
+        (hit,) = shiny_detector().boxes(view, False)
+        self.assertEqual(hit[:4], (394, 431, 413, 452))
 
     def test_bright_badges_survive_white_overlay_and_distance_text(self):
         for number in range(1, 5):

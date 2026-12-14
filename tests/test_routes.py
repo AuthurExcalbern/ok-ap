@@ -49,6 +49,8 @@ from src.gui.route_tab import RouteTab, _NewRouteDialog
 from src.image.kibo_hunt import (
     has_kibo_target_lock,
     hunt_view,
+    restore_shiny_badges,
+    special_kibo_badges,
     special_kibo_markers,
 )
 from src.image.route_navigation import (
@@ -289,7 +291,9 @@ META = {"shiny": {"name": "自定义", "scheduler": Local}}
         self.assertTrue(task.log_info.call_args.kwargs["notify"])
         annotated = task.log_info.call_args.kwargs["images"]
         self.assertEqual(annotated.shape, frame.shape)
-        self.assertTrue(np.any(np.any(annotated != frame, axis=2) & np.all(annotated == (60, 255, 60), axis=2)))
+        masked = config["screenshot_processor"](frame.copy())
+        self.assertFalse(np.array_equal(annotated, masked))
+        np.testing.assert_array_equal(restore_shiny_badges(annotated, special_kibo_badges(frame)), masked)
         self.assertIsNone(task.scheduler)
         self.assertIsNone(task.running_route_key)
 
@@ -2568,7 +2572,9 @@ class TestHuntSequence(unittest.TestCase):
         self.assertEqual(message, "发现闪光奇波！已停止操作，请前往捕捉。")
         self.assertTrue(tray)
         self.assertEqual(annotated.shape, frame.shape)
-        self.assertTrue(np.any(np.any(annotated != frame, axis=2) & np.all(annotated == (60, 255, 60), axis=2)))
+        masked = config["screenshot_processor"](frame.copy())
+        self.assertFalse(np.array_equal(annotated, masked))
+        np.testing.assert_array_equal(restore_shiny_badges(annotated, special_kibo_badges(frame)), masked)
         self.assertFalse(np.any(annotated[uid]))
         bus.screenshot.emit.assert_called_once_with(annotated, "notification/notification_1", False, None)
         np.testing.assert_array_equal(frame, original)
