@@ -206,6 +206,33 @@ class TestShinyDetector(unittest.TestCase):
         self.assertEqual(shiny_detector().detect(frame, threshold=0), [])
         self.assertEqual(list(special_kibo_badges(frame)), [])
 
+    def test_field_recovery_rejects_lookalikes_before_cnn_review(self):
+        # Only the interiors of the notification boxes, without the green strokes.
+        # Several of these passed the CNN even though the SVM rejected the shape.
+        detector = ShinyDetector()
+        for name, x, y in (
+            ("combat_glow", 882, 572),
+            ("edge_glow", 1880, 780),
+            ("overlapping_flowers", 792, 848),
+            ("costume_trim", 958, 872),
+            ("purple_stem", 1062, 814),
+            ("elite_label", 984, 270),
+        ):
+            with self.subTest(name=name), patch.object(detector, "_review", wraps=detector._review) as review:
+                frame = np.zeros((1080, 1920, 3), np.uint8)
+                insert(frame, f"shiny_false_{name}", x, y)
+                self.assertEqual(detector.detect(frame, threshold=0), [])
+                review.assert_not_called()
+
+    def test_field_recovery_keeps_the_exposed_outline_below_an_occlusion(self):
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        insert(frame, "shiny_gold_ring", 732, 808)
+        view = ShinyLayout(1920, 1080).field_view(frame)
+        # Cover both ears. The SVM margin drops below zero but the body and foot remain.
+        view[431:439, 394:413] = (64, 105, 110)
+        (hit,) = shiny_detector().boxes(view, False)
+        self.assertEqual(hit[:4], (394, 431, 413, 452))
+
     def test_bright_badges_survive_white_overlay_and_distance_text(self):
         for number in range(1, 5):
             with self.subTest(number=number):
