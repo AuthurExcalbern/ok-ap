@@ -165,17 +165,18 @@ def special_kibo_badges(
 
 
 class ShinyConfirmation:
-    """Per-route field evidence. Only emit boxes present in the current scan."""
+    """Confirm each view independently using the current and two preceding distinct scans."""
 
     max_age = 0.65
     max_distance = 48  # Right-ear coordinates in the 960 x 540 reference space.
+    minimap_max_distance = 16  # A map pin is about 13 px wide. The map radius is only 47 px.
     ear_tolerance = 6  # Same localisation tolerance as the labelled replays.
 
     def __init__(self):
         self._last_frame = None
         self._last_time = None
         self._last_stream_frame = (None, None)
-        self._previous: list[tuple[tuple[int, int], float]] = []
+        self._previous: list[tuple[ShinyBadge, float]] = []
 
     def scan(self, frame, method) -> tuple[ShinyBadge, ...]:
         # WGC can return the same capture in two different arrays.
@@ -199,17 +200,20 @@ class ShinyConfirmation:
             or (self._last_frame is not None and self._last_frame() is frame)
             or (stamp is not None and stream_frame == self._last_stream_frame)
         ):
-            return tuple(b for b in badges if b.minimap)
+            return ()
         self._last_stream_frame = stream_frame
         self._last_frame = weakref.ref(frame)
 
         # Allow one missed scan while limiting age and screen displacement.
-        current = {i: b.right_ear() for i, b in enumerate(badges) if not b.minimap}
+        current = [b.right_ear() for b in badges]
         pairs = sorted(
             (distance, i, j)
-            for i, ear in current.items()
+            for i, ear in enumerate(current)
             for j, (old, seen) in enumerate(self._previous)
-            if 0 < now - seen <= self.max_age and (distance := math.dist(ear, old)) <= self.max_distance
+            if badges[i].minimap == old.minimap
+            and 0 < now - seen <= self.max_age
+            and (distance := math.dist(ear, old.right_ear()))
+            <= (self.minimap_max_distance if old.minimap else self.max_distance)
         )
         matched, used = set(), set()
         moving = []
@@ -223,11 +227,11 @@ class ShinyConfirmation:
         if moving and len(matched) < min(len(current), len(self._previous)):
             self._recover_moving_pairs(current, pairs, moving, matched, used)
 
-        # One old box can support only one new box, even for overlapping badges.
+        # Carry an unmatched box for at most one missed scan.
         missed = [item for j, item in enumerate(self._previous) if j not in used and item[1] == self._last_time]
-        self._previous = [(ear, now) for ear in current.values()] + missed
+        self._previous = [(badge, now) for badge in badges] + missed
         self._last_time = now
-        return tuple(b for i, b in enumerate(badges) if b.minimap or i in matched)
+        return tuple(b for i, b in enumerate(badges) if i in matched)
 
     def _recover_moving_pairs(self, current, pairs, moving, matched, used):
         # A pan can put the new left badge closest to the old right badge. Only
@@ -238,9 +242,9 @@ class ShinyConfirmation:
             spares = [
                 k for _, new, k in pairs if new == i and k not in used and self._previous[k][1] == self._last_time
             ]
-            (x, y), _ = self._previous[j]
+            x, y = self._previous[j][0].right_ear()
             for other, spare in product(neighbours, spares):
-                (sx, sy), _ = self._previous[spare]
+                sx, sy = self._previous[spare][0].right_ear()
                 dx, dy = current[other][0] - x, current[other][1] - y
                 if math.dist(current[i], (sx + dx, sy + dy)) <= self.ear_tolerance:
                     matched.add(other)
