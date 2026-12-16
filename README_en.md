@@ -114,7 +114,9 @@ Installers and portable archives are available on
   runtime environment, uses GitHub update source).
 - **Portable**: Choose `ok-ap-win32-China-portable-*.7z` in mainland China
   or `ok-ap-win32-Global-portable-*.7z` elsewhere. Both include Python and
-  dependencies. Extract the entire archive and double-click `ok-ap\ok-ap.cmd`.
+  dependencies. Extract the entire archive and run `ok-ap\ok-ap.exe` or
+  `ok-ap\ok-ap.cmd`. Download a new archive to update the portable version.
+  Choose the installer for in-app updates.
 
 > 💡 **Note**: Windows Defender may block the installer on first run — click
 > "More info" and select "Run anyway".

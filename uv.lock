@@ -878,6 +878,7 @@ dependencies = [
     { name = "opencv-python" },
     { name = "pillow" },
     { name = "playwright" },
+    { name = "pyappify", extra = ["standalone"] },
     { name = "pyautogui" },
     { name = "pynput" },
     { name = "pypinyin" },
@@ -912,6 +913,7 @@ requires-dist = [
     { name = "opencv-python", specifier = "==4.12.0.88" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "playwright", specifier = "==1.57.0" },
+    { name = "pyappify", extras = ["standalone"], specifier = "==1.0.29" },
     { name = "pyautogui", specifier = "==0.9.54" },
     { name = "pynput", specifier = "==1.8.2" },
     { name = "pypinyin", specifier = ">=0.55,<1" },
@@ -1215,11 +1217,11 @@ wheels = [
 
 [[package]]
 name = "pyappify"
-version = "1.0.27"
+version = "1.0.29"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/60/e7/6a986f89ec3bd362caa3007292de8da718cf71e9c8f094950df6e2eca9d4/pyappify-1.0.27.tar.gz", hash = "sha256:4c3c76f5f91add3f65b34c5ddc707b00a20756e356a3c83cf444c150e2d07783", size = 89613, upload-time = "2026-12-08T17:58:42.659Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/18/8e/2aa2414eb76886bbfe70ad1efe33b2937d31ef545553bebe01de34a26622/pyappify-1.0.29.tar.gz", hash = "sha256:aaaf675e7a7653064115e98b4e111f178dc60d2fd7c54f750983bfb72b35623c", size = 93191, upload-time = "2026-12-16T03:51:01.633Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/38/f8/150f8389dd684d81d01e77c1107ff95d016085bb09894ab27714bb347a26/pyappify-1.0.27-py3-none-any.whl", hash = "sha256:a20a8eb5be727bc0a818628853fd6f9bdadf4851a341b5a48019f37ddd5da298", size = 98911, upload-time = "2026-12-08T17:58:41.383Z" },
+    { url = "https://files.pythonhosted.org/packages/39/a2/7441780701faabb29a1d765826df49937af6932d83632d8b7c572dcdef7c/pyappify-1.0.29-py3-none-any.whl", hash = "sha256:53dce6dfed46cf4120af73d73ece639b8ca4938e0f93c8d91c7b380f5df5cb94", size = 102755, upload-time = "2026-12-16T03:51:00.564Z" },
 ]
 
 [package.optional-dependencies]

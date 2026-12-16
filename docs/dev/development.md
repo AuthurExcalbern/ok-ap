@@ -1646,6 +1646,14 @@ uv run python main_debug.py    # Debug（更多日志、overlay、热重载）
   自动生成包含 16 / 24 / 32 / 48 / 64 / 128 / 256 像素尺寸的 `icons/icon.ico`，
   供 Windows 启动器 EXE 和安装包使用。更换图标时只需更新 PNG。
 
+- 发布工作流按提交锁定 `pyappify-action v1.1.12`，`version` 指定启动器 `v2.0.1`，
+  `app_version` 指定本次应用的 tag。Python 客户端由 `pyproject.toml` 和 `uv.lock`
+  锁定为 `pyappify[standalone]==1.0.29`。升级时一起检查这三处版本。
+  China 和 Global 安装版分别从 CNB 和 GitHub 的 Git 仓库更新。
+  自带运行环境的 7z 免安装版通过 `ok-ap.exe` 或 `ok-ap.cmd` 直接启动，按整包更新。
+  两个入口都不设置 `PYAPPIFY_VERSION`。`main.py` 用框架的 `is_portable_install`
+  识别免安装版，避免套用源码开发环境的设置。发布前校验压缩包完整性、两个入口和免安装标记。
+
 - 发版串行执行，使用 `queue: max` 保留最多 100 个等待任务，后来的 tag 不会替换已有的排队任务。
 
 - 手动发版会在 tag 注释中记录 `Release-Run`（当前工作流 run 的 URL）。

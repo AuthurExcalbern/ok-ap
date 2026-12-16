@@ -287,5 +287,58 @@ class TestReleaseSyncWorkflow(unittest.TestCase):
         self.assertEqual(self.sync(), "D\tsrc/interaction/Key.py")
 
 
+@unittest.skipUnless(os.name == "nt" and POWERSHELL and shutil.which("7z"), "Windows, PowerShell and 7-Zip required")
+class TestReleaseAssets(unittest.TestCase):
+    def prepare(self, directory: Path, *, include_exe=True):
+        dist = directory / "pyappify_dist"
+        dist.mkdir()
+        root = directory / "ok-ap"
+        app = root / "data/apps/ok-ap"
+        app.mkdir(parents=True)
+        (app / "pyappify-portable.json").write_text("{}", encoding="utf-8")
+        (root / "ok-ap.cmd").write_text("@echo off\n", encoding="utf-8")
+        if include_exe:
+            (root / "ok-ap.exe").write_bytes(b"launcher")
+        for region in ("China", "Global"):
+            base = f"ok-ap-win32-{region}"
+            (dist / f"{base}-setup.exe").write_bytes(b"installer")
+            subprocess.run(
+                ["7z", "a", "-t7z", str(dist / f"{base}.7z"), root.name],
+                cwd=directory,
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+        script = directory / "prepare.ps1"
+        script.write_text(workflow_step_script("prepare_assets"), encoding="utf-8")
+        assert POWERSHELL is not None
+        return subprocess.run(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(script)],
+            cwd=directory,
+            env={**os.environ, "VERSION": "v1.2.3"},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+
+    def test_both_regions_keep_versioned_setup_and_portable_names(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = self.prepare(Path(folder))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            expected = {
+                f"ok-ap-win32-{region}-{kind}-v1.2.3.{ext}"
+                for region in ("China", "Global")
+                for kind, ext in (("setup", "exe"), ("portable", "7z"))
+            }
+            self.assertEqual({file.name for file in (Path(folder) / "pyappify_dist").iterdir()}, expected)
+
+    def test_rejects_cmd_only_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = self.prepare(Path(folder), include_exe=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(r"Missing ok-ap\ok-ap.exe", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

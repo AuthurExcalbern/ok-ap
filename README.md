@@ -90,7 +90,8 @@ Python 代码，安装后需查看源码并逐版本确认信任。[工坊使用
   `ok-ap-win32-Global-setup-*.exe`（安装包自带运行环境，更新源为 GitHub）。
 - **免安装版**：在中国大陆选 `ok-ap-win32-China-portable-*.7z`，其他地区选
   `ok-ap-win32-Global-portable-*.7z`。两版均自带 Python 和依赖，完整解压后双击
-  `ok-ap\ok-ap.cmd` 启动。
+  `ok-ap\ok-ap.exe` 即可启动，也可继续使用 `ok-ap\ok-ap.cmd`。
+  免安装版需下载新版压缩包更新。希望在应用内更新时请选择安装版。
 
 > 💡 **提示**：安装包首次运行若被 Windows Defender 拦截，点击「更多信息」并选择「仍要运行」即可。
 

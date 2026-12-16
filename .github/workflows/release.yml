@@ -307,14 +307,19 @@ jobs:
 
       - name: Build with PyAppify Action
         id: build-app
-        uses: ok-oldking/pyappify-action@master
+        uses: ok-oldking/pyappify-action@b5cdc88a19d855e43e60810f1d93e1638f991323 # v1.1.12
         with:
+          version: v2.0.1
           app_version: ${{ needs.prepare.outputs.tag }}
           build_setup: true
           package_zip: true
           package_zip_format: 7z
+          # The Git installers own updates. The self-contained archives run directly.
+          package_zip_updater: false
+          package_update: false
 
       - name: Prepare versioned release assets
+        id: prepare_assets
         shell: pwsh
         env:
           VERSION: ${{ needs.prepare.outputs.safe_tag }}
@@ -323,13 +328,18 @@ jobs:
           foreach ($region in 'China', 'Global') {
             $baseName = "ok-ap-win32-$region"
             $portable = "pyappify_dist/$baseName.7z"
+            $setup = Get-Item -LiteralPath "pyappify_dist/$baseName-setup.exe" -ErrorAction Stop
+            if (!$setup.Length) { throw "Empty installer: $setup" }
             7z t -t7z $portable
             if ($LASTEXITCODE -ne 0) { throw "Failed to verify $portable" }
+            # PyAppify can fall back to a CMD-only archive with just a warning.
+            $listing = 7z l -t7z -ba -slt $portable
+            if ($LASTEXITCODE -ne 0) { throw "Failed to list $portable" }
+            foreach ($entry in 'ok-ap\ok-ap.exe', 'ok-ap\ok-ap.cmd', 'ok-ap\data\apps\ok-ap\pyappify-portable.json') {
+              if ($listing -notcontains "Path = $entry") { throw "Missing $entry in $portable" }
+            }
             Rename-Item -LiteralPath $portable -NewName "$baseName-portable-$version.7z"
-          }
-
-          Get-ChildItem -Path pyappify_dist -File -Filter '*.exe' | ForEach-Object {
-            Rename-Item -LiteralPath $_.FullName -NewName "$($_.BaseName)-$version$($_.Extension)"
+            Rename-Item -LiteralPath $setup.FullName -NewName "$baseName-setup-$version.exe"
           }
 
       - name: Upload build artifacts
@@ -337,8 +347,9 @@ jobs:
         with:
           name: pyappify_dist-${{ needs.prepare.outputs.safe_tag }}
           path: |
-            pyappify_dist/*.exe
+            pyappify_dist/ok-ap-win32-*-setup-*.exe
             pyappify_dist/ok-ap-win32-*-portable-*.7z
+          if-no-files-found: error
           compression-level: 0
           overwrite: true
 
@@ -369,8 +380,8 @@ jobs:
             - [夸克网盘](https://pan.quark.cn/s/5f0cb1150fc4)
             - [百度网盘](https://pan.baidu.com/s/1gz4JZyMtvcXL6lL9xIPEQQ?pwd=okap)
 
-            中国大陆选 **China**，其他地区选 **Global**。两个地区的免安装包均自带 Python 和依赖，完整解压后双击 `ok-ap\ok-ap.cmd` 启动。
-            Choose **China** in mainland China or **Global** elsewhere. Both portable archives include Python and dependencies. Extract the entire archive and double-click `ok-ap\ok-ap.cmd` to start.
+            中国大陆选 **China**，其他地区选 **Global**。免安装包自带 Python 和依赖，完整解压后双击 `ok-ap\ok-ap.exe` 或 `ok-ap\ok-ap.cmd` 启动。需要应用内更新时请选择安装版。
+            Choose **China** in mainland China or **Global** elsewhere. Extract the entire portable archive and run `ok-ap\ok-ap.exe` or `ok-ap\ok-ap.cmd`. Choose the installer for in-app updates.
 
             | 文件 / File | 适用情况 / When to use | 下载 / Download |
             | --- | --- | --- |

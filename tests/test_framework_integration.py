@@ -476,9 +476,47 @@ class TestFrameworkIntegration(unittest.TestCase):
             # Windows 下 patch.dict 在还原进程环境时会丢失值为空的 Git 配置。
             patch.object(os, "environ", os.environ.copy()),
             patch("pyappify.pyappify_version", "", create=True),
+            patch("pyappify.is_package_install", return_value=False),
+            patch("pyappify.get_app_json_path", return_value=None),
+            patch.object(app_main, "create_basic_options", wraps=app_main.create_basic_options) as options,
             patch.object(app_main, "WindowChoiceApp", return_value=fake_ok),
         ):
             os.environ.pop("OK_DISABLE_PYAPPIFY", None)
             app_main.main(debug=False)
             self.assertEqual(os.environ.get("OK_DISABLE_PYAPPIFY"), "1")
+            options.assert_called_once()
             fake_ok.start.assert_called_once_with()
+
+    def test_portable_marker_skips_dev_options_without_enabling_updates(self):
+        import main as app_main
+
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(os, "environ", os.environ.copy()),
+            patch("pyappify.pyappify_version", None),
+            patch("pyappify.is_package_install", return_value=False),
+            patch("pyappify.get_app_json_path", return_value=str(Path(folder) / "app.json")),
+            patch.object(app_main, "create_basic_options") as options,
+            patch.object(app_main, "WindowChoiceApp") as app,
+        ):
+            (Path(folder) / "pyappify-portable.json").write_text("{}", encoding="utf-8")
+            os.environ.pop("OK_DISABLE_PYAPPIFY", None)
+            app_main.main()
+            self.assertEqual(os.environ.get("OK_DISABLE_PYAPPIFY"), "1")
+            options.assert_not_called()
+            app.return_value.start.assert_called_once_with()
+
+    def test_git_installer_keeps_launcher_updates_enabled(self):
+        import main as app_main
+
+        with (
+            patch.object(os, "environ", os.environ.copy()),
+            patch("pyappify.pyappify_version", "2.0.1"),
+            patch.object(app_main, "create_basic_options") as options,
+            patch.object(app_main, "WindowChoiceApp") as app,
+        ):
+            os.environ.pop("OK_DISABLE_PYAPPIFY", None)
+            app_main.main()
+            self.assertNotIn("OK_DISABLE_PYAPPIFY", os.environ)
+            options.assert_not_called()
+            app.return_value.start.assert_called_once_with()
