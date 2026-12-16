@@ -67,17 +67,28 @@ class HatchClaimTests(unittest.TestCase):
 
     def test_visits_station_once_across_book_animation_and_returns_to_main(self):
         home = cv2.resize(_read("ok_templates/screenshot_20261127_220754.png"), (1280, 720))
-        self.replay(home, home, self.grid, self.grid, self.transition, self.queue, self.grid, self.grid)
+        self.replay(
+            home,
+            home,
+            self.grid,
+            self.grid,
+            self.grid,
+            self.transition,
+            self.queue,
+            self.queue,
+            self.grid,
+            self.grid,
+            home,
+        )
         task = self.task
         self.collector.MAX_BUILDINGS = 1
         task.executor.exit_event.is_set.return_value = False
-        task.executor.wait_until_settle_time = 0
         task.ui_ensure = Mock(return_value=True)
         self.collector.process_building = Mock()
         self.collector.run()
         self.collector.process_building.assert_called_once_with()
         self.assertEqual(
-            self.actions, [(2, FeatureList.home_building_manage), (4, "hatch_station"), (6, "esc"), (8, "esc")]
+            self.actions, [(2, FeatureList.home_building_manage), (5, "hatch_station"), (8, "esc"), (10, "esc")]
         )
         self.assertEqual(task.ui_ensure.call_args_list, [call(page_home), call(page_main)])
 
@@ -86,7 +97,7 @@ class HatchClaimTests(unittest.TestCase):
         self.task.ui_ensure = Mock()
         with self.assertRaises(WaitFailedException):
             self.collector.nav.close()
-        self.assertEqual(self.actions, [(0, "esc")])
+        self.assertEqual(self.actions, [])
         self.task.ui_ensure.assert_not_called()
 
     def test_notice_and_both_challenge_buttons_scale_with_game(self):
@@ -175,6 +186,7 @@ class HatchClaimTests(unittest.TestCase):
                 (5, (0.5, 0.93)),
                 (7, "home_hatch_collect"),
                 (8, "esc"),
+                (9, "esc"),
                 (14, "home_hatch_collect"),
                 (15, (0.5, 0.93)),
             ],
@@ -199,9 +211,7 @@ class HatchClaimTests(unittest.TestCase):
         self.replay(self.queue, other_slot, *([self.queue] * 12))
         with self.assertRaises(HatchClaimFailed):
             self.collector.process_building()
-        self.assertEqual(
-            self.actions, [(1, "home_hatch_collect"), (3, "home_hatch_collect"), (4, "home_hatch_collect")]
-        )
+        self.assertEqual(self.actions, [(i, "home_hatch_collect") for i in range(1, 12) if i != 2])
         self.assertLessEqual(self.tick, 12)
 
     def test_retry_only_on_queue_and_only_close_a_visible_result(self):
@@ -225,11 +235,11 @@ class HatchClaimTests(unittest.TestCase):
         self.collector.process_building()
         self.assertEqual([action for _, action in self.actions], ["home_hatch_collect", (0.5, 0.93)] * 4)
 
-    def test_unconfirmed_claim_does_not_count_as_empty_or_spam_escape(self):
+    def test_unconfirmed_claim_only_retries_escape_while_raid_is_visible(self):
         self.replay(self.queue, *([self.empty] * 4), *([self.raid] * 45))
         with self.assertRaises(HatchClaimFailed):
             self.collector.process_building()
-        self.assertEqual(self.actions, [(1, "home_hatch_collect"), (6, "esc")])
+        self.assertEqual(self.actions, [(1, "home_hatch_collect"), *[(i, "esc") for i in range(6, 17)]])
 
     def test_exit_to_grid_discards_old_positions_and_rescans_only_once(self):
         self.task.ui_ensure = Mock(return_value=True)
@@ -271,7 +281,7 @@ class HomeHatchTaskTest(unittest.TestCase):
 
         self.assertEqual(
             collector.nav.open.call_args_list,
-            [call(collector.building, spot, retry=True) for spot in ("first", "second", "third")],
+            [call(collector.building, spot) for spot in ("first", "second", "third")],
         )
         self.assertEqual(collector.process_building.call_count, 3)
         collector.nav.scroll.assert_called_once_with(down=True)

@@ -80,7 +80,7 @@ class TerminalRunner:
 
     def _finish_visit(self):
         self._close()
-        self.task.send_key("esc", after_sleep=0.25)
+        self.nav.leave_list()
         if self.task.ui_ensure(page_home) is False:
             raise HomeReadError("Could not leave production")
         self.locations.clear()
@@ -260,7 +260,7 @@ class TerminalRunner:
                 del due[building]
         return None
 
-    def advance(self, *, threshold=math.inf, should_yield=None, refresh=False, wake=False):
+    def advance(self, *, threshold=math.inf, should_yield=None, refresh=False):
         """Visit at most one production wave. A later visit rebuilds all UI coordinates."""
         state = self.store.read()
         self.issued.update(state.issued)
@@ -276,9 +276,6 @@ class TerminalRunner:
                 state = self.refresh()
             if state.uncertain or state.running:
                 raise HomeReadError(self.task.tr("有批次尚未核实入包，请检查游戏后更新库存。"))
-            # A completed scan may have committed just before a process interruption.
-            if wake:
-                return Visit(progressed=True)
             plan = state.schedule()
             if not plan.jobs:
                 if state.pending:

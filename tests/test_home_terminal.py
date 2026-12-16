@@ -54,7 +54,6 @@ from src.image.home_recipes import product_grade
 from src.patches.cascade_dropdown_patch import GroupedDropDownEditor
 from src.super_queue.model import Member, Plan
 from src.super_queue.scheduler import Scheduler, State
-from src.super_queue.store import RuntimeStore
 from src.tasks.onetime.home_inventory_task import HomeInventoryTask, HomeProductionTask
 from src.tasks.onetime.home_order_task import HomeOrderTask
 from src.tasks.queue_members import MemberSession
@@ -270,7 +269,7 @@ class TerminalPlanningTests(unittest.TestCase):
         state.snapshot({BRICK: 3})
         state.request(BRICK, 2)
         state.request(BRICK, 1, "rule")
-        state.queue_order("member", "op", BRICK, 2)
+        state.queue_order("member", BRICK, 2)
         state.order({BRICK: 12}, kiln=True)
         self.assertEqual(state.pending[-1].remaining, 4)
         state.snapshot({BRICK: 4})
@@ -282,7 +281,6 @@ class TerminalPlanningTests(unittest.TestCase):
         state.order({}, kiln=False)
         self.assertEqual([r.source for r in state.pending], ["manual", "rule", "queue"])
         self.assertEqual(state.pending[-1].owner, "member")
-        self.assertEqual(state.receipts, {"member": "op"})
 
     def test_cancel_clears_requests_and_reservations_preserving_rules(self):
         state = TerminalState()
@@ -477,9 +475,6 @@ class RunnerTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.store = TerminalStore(Path(temp.name) / "state.json")
         self.task = Mock(config={}, tr=str)
-        self.enterContext(
-            patch("src.tasks.account_session.RuntimeStore", return_value=RuntimeStore(Path(temp.name) / "runtime.json"))
-        )
         self.task.loop.side_effect = lambda *a, **k: range(100)
         self.task.active_time.return_value = 1.0
         self.runner = TerminalRunner(self.task, self.store)
@@ -644,11 +639,11 @@ class RunnerTests(unittest.TestCase):
         self.assertGreater(visit.check_at, 0)
         self.assertEqual(len(self.store.read().slots), 1)
         self.worker.remaining.return_value = 1
-        again = self.runner.advance(should_yield=lambda: False, wake=True)
+        again = self.runner.advance(should_yield=lambda: False)
         self.assertGreater(again.check_at, 0)
         self.worker.remaining.return_value = 0
         self.scan.return_value = Counter({BOARD: 1})
-        self.runner.advance(should_yield=lambda: False, wake=True)
+        self.runner.advance(should_yield=lambda: False)
         self.assertFalse(self.store.read().pending)
         self.assertFalse(self.store.read().slots)
         self.assertEqual(self.started, [(BOARD, 1)])
@@ -660,7 +655,7 @@ class RunnerTests(unittest.TestCase):
         self.runner.advance(threshold=0)
         self.scan.return_value = Counter({BOARD: 2})
         with self.assertRaises(HomeReadError):
-            self.runner.advance(should_yield=lambda: False, wake=True)
+            self.runner.advance(should_yield=lambda: False)
         state = self.store.read()
         self.assertTrue(state.running)
         self.assertFalse(state.slots)
@@ -678,7 +673,7 @@ class RunnerTests(unittest.TestCase):
         self.scan.return_value = Counter({BOARD: 1})
         del self.runner._open
         with patch("src.home.scheduler.Workshop", return_value=self.worker):
-            self.runner.advance(wake=True)
+            self.runner.advance()
         self.assertEqual([c.args[1] for c in self.nav.open.call_args_list], [first, second, second])
         self.assertFalse(self.store.read().pending)
         self.assertEqual(self.started, [(BOARD, 1)])
@@ -693,7 +688,7 @@ class RunnerTests(unittest.TestCase):
         for match in (True, False):
             self.worker.matches_slots.return_value = match
             with self.subTest(match=match), self.assertRaises(HomeReadError):
-                self.runner.advance(wake=True)
+                self.runner.advance()
             self.assertEqual(self.store.read(), before)
         self.claim.assert_not_called()
         self.scan.assert_not_called()
@@ -704,10 +699,10 @@ class RunnerTests(unittest.TestCase):
         worker = Workshop(panel)
         rows = [Running(Batch(BOARD, 2, ()), 0, 0), Running(Batch(CARVING, 1, ()), 1, 0)]
         frame = object()
-        panel.wait_queue.return_value = frame, 3
+        panel.read_queue.return_value = frame, 3
         self.assertFalse(worker.matches_slots(rows))
         panel.slot_quantity.assert_not_called()
-        panel.wait_queue.return_value = frame, 2
+        panel.read_queue.return_value = frame, 2
         panel.slot_quantity.return_value = None
         with self.assertRaises(HomeReadError):
             worker.matches_slots(rows)
@@ -719,16 +714,15 @@ class RunnerTests(unittest.TestCase):
             self.assertTrue(worker.matches_slots(rows))
             self.assertEqual(score.call_args.args[1], BACKPACK_ITEMS[CARVING].icon)
 
-    def test_queue_order_is_idempotent(self):
+    def test_queue_order_waits_only_for_an_actual_outstanding_request(self):
         with self.store.edit() as state:
             state.snapshot({})
-            self.assertTrue(state.queue_order("x", "1", BOARD, 1))
-            self.assertFalse(state.queue_order("x", "2", BOARD, 1))
+            self.assertTrue(state.queue_order("x", BOARD, 1))
+            self.assertFalse(state.queue_order("x", BOARD, 1))
             state.snapshot({BOARD: 1})
         with self.store.edit() as state:
-            self.assertTrue(state.queue_order("x", "1", BOARD, 1))
             self.assertFalse(state.pending)
-            self.assertTrue(state.queue_order("x", "2", BOARD, 1))
+            self.assertTrue(state.queue_order("x", BOARD, 1))
 
     def test_empty_board_never_opens_inventory(self):
         with (
@@ -890,8 +884,6 @@ class TerminalGuiTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.store = TerminalStore(Path(temp.name) / "state.json")
-        self.runtime = RuntimeStore(Path(temp.name) / "runtime.json")
-        self.enterContext(patch("src.gui.home_terminal_tab.RuntimeStore", return_value=self.runtime))
         with self.store.edit() as state:
             state.snapshot({WOOD: 60})
         self.tab = HomeTerminalTab(self.store)
@@ -973,7 +965,6 @@ class TerminalGuiTests(unittest.TestCase):
         with (
             patch.object(production, "ensure_main") as ensure,
             patch("src.home.scheduler.claim_home") as collect,
-            patch("src.tasks.account_session.RuntimeStore", return_value=self.runtime),
         ):
             self.tab._launch(False)
             self.assertTrue(controller.is_task_pending(production))
@@ -1270,9 +1261,6 @@ class TerminalGuiTests(unittest.TestCase):
         self.assertEqual(self.store.read().equip_requests[0].quantity, 20)
         self.assertIn("运行记录已变化", self.tab.message.text())
         self.tab._tick(force=True)
-        with self.runtime.claim(), patch.object(Dialog, "exec", return_value=True):
-            self.tab._equip_dialog(CLOUD_RING)
-        self.assertIn("请先停止", self.tab.message.text())
 
     def test_unknown_forge_click_requires_explicit_review_before_relaunch(self):
         _, controller = self.inventory_task()

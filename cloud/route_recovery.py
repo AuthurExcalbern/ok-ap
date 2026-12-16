@@ -96,17 +96,27 @@ class CloudRouteRecovery(NativeSuperQueueTask):
         except MapUnavailableError as exc:
             if type(exc) is not MapUnavailableError or not self._can_drive():
                 raise
-            state = self._map_input_state()
-            self.logger.warning(f"Cloud map unconfirmed: {exc}; browser M before={before}, after={state}")
-            frame = self.next_frame()  # Includes the route's shiny and cancel checks.
-            if not state or state["focus"] not in ("page", "game") or not self._map_hud(frame) or not self._can_drive():
+            for frame in self.loop(time_out=22, raise_if_time_out=False):
+                if frame is None or self.is_loading_screen(frame):
+                    continue
+                state = self._map_input_state()
+                self.logger.warning(f"Cloud map unconfirmed: {exc}; browser M before={before}, after={state}")
+                if not state or state["focus"] not in ("page", "game") or not self._can_drive():
+                    raise
+                # Re-arm input only on the live field. Each map attempt checks
+                # fresh screenshots and may already find a late transition.
+                if self._map_hud(frame):
+                    height, width = frame.shape[:2]
+                    self.click(width // 2, height // 2, down_time=0.08)
+                    self.sleep(0.2)
+                try:
+                    super()._open_player_map()
+                    break
+                except MapUnavailableError as retry:
+                    if type(retry) is not MapUnavailableError:
+                        raise
+            else:
                 raise
-            # Re-arm the official stream's input just as a click on the field would.
-            # CloudInteraction targets only the authorized surface via the private browser.
-            height, width = frame.shape[:2]
-            self.click(width // 2, height // 2, down_time=0.08)
-            self.sleep(0.2)
-            super()._open_player_map()
         self.logger.info(f"Cloud map confirmed on stream: browser M before={before}, after={self._map_input_state()}")
 
     def _create_scheduler(self, route, factory):

@@ -78,7 +78,6 @@ from src.route.shiny_scheduler import ShinyRouteCombat, ShinyScheduler
 from src.route.store import RoutePoint, RoutePose, RouteStore
 from src.route.task import BaseRouteTask, RecordingControl, TaskEventBus
 from src.super_queue.model import Member, Plan
-from src.super_queue.store import RuntimeStore
 from src.tasks.onetime.super_queue_task import SuperQueueTask
 
 
@@ -433,7 +432,6 @@ META = {"name": "观察", "scheduler": lambda task, route: Observer(task, route)
                 patch.object(ShinyScheduler, "_clear_site", return_value=False),
             ):
                 task = SuperQueueTask(Mock(), SimpleNamespace(tr=str))
-                task.runtime = RuntimeStore(self.root / "runtime.json")
                 task.pending_plan = Plan(tuple(Member("route", r.directory.name) for r in queue), production=False)
                 task.trial = not repeat
                 task.executor.device_manager.config = {}
@@ -820,7 +818,6 @@ META = {"walk": {"name": "Walk", "scheduler": CustomScheduler}}
         task.config = {"路线队列": ["saved"], "循环运行": True}
         task.loop = lambda **_: range(2)
         task.ensure_main = Mock()
-        task.runtime = RuntimeStore(self.root / "runtime.json")
         task.run_route = Mock()
         with (
             patch("src.gui.route_tab.start_task", side_effect=lambda *_: task.run()),
@@ -1018,6 +1015,7 @@ class TestMovementObservations(unittest.TestCase):
     def test_takeoff_aligns_camera_even_if_body_already_faces_departure(self):
         task, keys = Mock(), Mock()
         task._face_departure = BaseRouteTask._face_departure.__get__(task)
+        task.active_time.return_value = 0.0
         task.loop.side_effect = [range(4), [4]]
         locator = Mock()
         locator.locate.return_value = (0, 0)
@@ -1032,6 +1030,16 @@ class TestMovementObservations(unittest.TestCase):
         self.assertGreater(task._route_turn.call_count, 0)
         self.assertTrue(all(dx > 0 and dy == 0 for (dx, dy), _ in task._route_turn.call_args_list))
         self.assertNotIn(call("w"), keys.set.call_args_list)
+
+    def test_turn_retries_stationary_heading_without_repeating_a_delayed_turn(self):
+        task, locator = Mock(), Mock()
+        task.loop.return_value = [0, 0, 0, 15, 45, 90]
+        task.active_time.side_effect = [0.0, 0.1, 0.6, 0.7, 0.8]
+        locator.locate.return_value = (0, 0)
+        locator.area.projection.rotation_deg = 0
+        with patch("src.route.navigation.minimap_heading", side_effect=lambda f, **_: f):
+            self.assertTrue(BaseRouteTask._face_departure(task, locator, direction=90))
+        self.assertEqual(task._route_turn.call_args_list, [call(460, 0)] * 2)
 
     def test_heading_reads_rotated_player_chevrons_at_different_resolutions(self):
         for fixture, expected in (("forest_node", 232), ("nightfall_spawn", 0)):
@@ -1117,7 +1125,8 @@ class TestMovementObservations(unittest.TestCase):
         self.assertEqual(stalled[0], call("w", "space"))
         released = stalled.index(call("w"))
         self.assertIn(call("w", "space"), stalled[released + 1 :])  # one clearance probe
-        self.assertEqual(stalled[-8:], [call("w")] * 8)
+        self.assertIn(call(), stalled)  # reissue held movement after a stationary fix
+        self.assertEqual([cmd for cmd in stalled if cmd != call()][-8:], [call("w")] * 8)
 
     def test_blocked_climb_and_level_rejoin_back_away_and_rise_once_before_resuming(self):
         for lift in (0, 1):
@@ -1404,25 +1413,21 @@ class TestMovementObservations(unittest.TestCase):
                 locator.area.projection.rotation_deg = 0
                 locator.locate.side_effect = lambda frame, **_: frame
                 task.active_time.side_effect = iter(np.arange(0, 8, 0.2))
-                task.loop.return_value = [(0.0, 0.0)] * 9 + [(0.0, 7.0), (0.0, 19.5)]
-                confirmation = task.next_frame.return_value
+                locked, unlocked = object(), object()
+                checks = [locked, None, locked, unlocked] if still_locked else [unlocked]
+                task.loop.side_effect = [[(0.0, 0.0)] * 9 + [(0.0, 7.0), (0.0, 19.5)], checks]
 
-                def lock_visible(frame, confirmation=confirmation, keys=keys, still_locked=still_locked):
-                    if frame is confirmation:
+                def lock_visible(frame):
+                    if frame is locked or frame is unlocked:
                         self.assertEqual(keys.set.call_args, call())
-                        return still_locked
-                    return True
+                        return frame is locked
+                    return not task.middle_click.called and task.loop.call_count == 1
 
                 task.has_target_lock.side_effect = lock_visible
                 with patch("src.route.navigation.minimap_heading", return_value=90.0):
                     BaseRouteTask._follow_line(task, locator, poses, keys)
-                task.next_frame.assert_called()
-                if still_locked:
-                    task.middle_click.assert_called_once()
-                    task._face_departure.assert_called_once()
-                else:
-                    task.middle_click.assert_not_called()
-                    task._face_departure.assert_not_called()
+                self.assertEqual(task.middle_click.call_count, 2 if still_locked else 0)
+                self.assertEqual(task._face_departure.call_count, int(still_locked))
 
     def test_steering_converges_with_delayed_heading_and_different_sensitivities(self):
         for flying, sensitivity in ((True, 0.065), (True, 0.145), (False, 0.045), (False, 0.22)):
@@ -1574,7 +1579,8 @@ class TestRouteTravel(unittest.TestCase):
         self.scheduler = Mock(inspection_interval=0.18)
         self.task.scheduler = self.scheduler
         self.open_map = self.task.open_region_map = Mock()
-        self.task._select_waypoint = Mock(return_value=Box(1640, 984, 58, 33, name="传送"))
+        self.task._select_waypoint = Mock(return_value="selected")
+        self.task._travel_button = Mock(return_value=Box(1640, 984, 58, 33, name="传送"))
         spawn = map_catalog()[101000].waypoint(1010010).spawn_xz
         assert spawn is not None
         self.position = self.task.get_player_position = Mock(
@@ -1603,6 +1609,20 @@ class TestRouteTravel(unittest.TestCase):
         self.assertEqual(self.scheduler.on_frame.call_args_list, [call("loading")] + [call("hud")] * 4)
         with self.assertRaises(RouteNavigationError):
             self.task._inspect_frame(None)
+
+    def test_travel_retargets_after_lost_clicks_and_stops_once_loading_begins(self):
+        frames = iter([(1, "panel"), (2.5, "panel"), (3, "loading"), (4, "panel"), (5, "hud"), (6.2, "hud")])
+
+        def next_frame():
+            self.now, frame = next(frames)
+            return frame
+
+        self.executor.next_frame.side_effect = next_frame
+        self.task._travel_button = Mock(side_effect=[Box(x, 984, 58, 33) for x in (1600, 1610, 1620)])
+        self.task.teleport_to(101000, 1010010)
+        self.assertEqual(self.task._travel_button.call_count, 3)
+        self.assertEqual(self.executor.interaction.click.call_count, 3)
+        self.position.assert_called_once()
 
     def test_loading_during_map_recovery_waits_without_sending_escape(self):
         self.executor.next_frame.side_effect = lambda: "loading" if self.now < 15 else "hud"
@@ -1935,11 +1955,11 @@ class TestHuntSequence(unittest.TestCase):
 
     def test_cramped_takeoff_moves_aside_only_if_the_first_mount_fails(self):
         task = Mock()
-        task.loop.side_effect = [[object()], [object()]]
-        task._riding.side_effect = [False, False, False, True]
+        task.loop.return_value = [object()] * 5
+        task._riding.side_effect = [False, False, False, False, True]
         self.assertTrue(BaseRouteTask._take_off_near_point(task))
         task._pulse.assert_called_once_with(("d",), 0.70)
-        self.assertEqual(task.send_key.call_count, 2)
+        self.assertEqual(task.send_key.call_count, 3)
         task.click.assert_not_called()
 
     def test_takeoff_without_the_menu_icon_requires_on_foot_controls(self):
@@ -1952,8 +1972,9 @@ class TestHuntSequence(unittest.TestCase):
             with self.subTest(riding=riding, party=party, heading=heading):
                 task = Mock()
                 task._map_hud.return_value = False
-                task._riding.side_effect = [riding, True]
-                task.loop.return_value = [object()]
+                valid = riding is False and party and heading is not None
+                task._riding.side_effect = [riding, True] if valid else [riding, riding]
+                task.loop.return_value = [object(), object()]
                 with (
                     patch("src.route.navigation.read_team_hud", return_value=(party,)),
                     patch(
@@ -1974,8 +1995,15 @@ class TestHuntSequence(unittest.TestCase):
                 expected = [call(("s", "space"), 0.8), call(("space",), 4.5)] if mounted else []
                 self.assertEqual(task._pulse.call_args_list, expected)
 
-    def test_empty_site_scans_four_views_in_place_and_leaves(self):
+    def _hunt_task(self):
         task = Mock(tr=str)
+        task.active_time.return_value = 0.0
+        task.next_frame.return_value = np.zeros((540, 960, 3), np.uint8)
+        task.loop.side_effect = lambda **_: (task.next_frame() for _ in range(3))
+        return task
+
+    def test_empty_site_scans_four_views_in_place_and_leaves(self):
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler._recall_kibo = task.next_frame
         scheduler.combat = Mock()
@@ -1985,15 +2013,15 @@ class TestHuntSequence(unittest.TestCase):
             self.assertFalse(scheduler._clear_site())
         task._set_mounted.assert_called_once_with(False)
         self.assertEqual(task._route_turn.call_args_list, [call(1170, 0)] * 3)
-        self.assertEqual(scheduler.combat.acquire_target.call_count, 4)
-        self.assertEqual(task.sleep.call_args_list, [call(0.08)] * 3)
+        self.assertEqual(scheduler.combat.acquire_target.call_count, 12)
+        self.assertEqual(task.sleep.call_args_list.count(call(0.08)), 3)
         scheduler.combat.combat_once.assert_not_called()
         task.click.assert_not_called()
         task._pulse.assert_not_called()
-        task.loop.assert_not_called()
+        self.assertEqual(task.loop.call_count, 7)
 
     def test_combat_mid_sweep_resumes_remaining_views_once(self):
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler._recall_kibo = task.next_frame
         scheduler.combat = Mock()
@@ -2005,14 +2033,15 @@ class TestHuntSequence(unittest.TestCase):
         self.assertEqual(scheduler._search_view.call_count, 4)
         self.assertEqual(task._route_turn.call_args_list, [call(1170, 0), call(-1170, 0), call(1170, 0)])
         task._pulse.assert_not_called()
-        task.loop.assert_not_called()
+        self.assertEqual(task.loop.call_count, 3)
 
     def test_ending_combat_during_a_cutscene_waits_for_the_field_without_input(self):
         hidden = np.zeros((540, 960, 3), np.uint8)
         field = hidden.copy()
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler.combat = Mock()
+        task.loop.side_effect = None
         task.loop.return_value = [hidden, hidden, field]
         task._map_hud.side_effect = lambda frame: frame is field
         self.assertIs(scheduler._wait_for_field_after_combat(), field)
@@ -2024,7 +2053,7 @@ class TestHuntSequence(unittest.TestCase):
         scheduler.combat.acquire_target.assert_not_called()
 
     def test_final_view_waits_for_the_field_before_releasing_the_site(self):
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler._recall_kibo = task.next_frame
         scheduler.combat = Mock()
@@ -2035,7 +2064,7 @@ class TestHuntSequence(unittest.TestCase):
         scheduler._wait_for_field_after_combat.assert_called_once_with()
 
     def test_final_view_fights_a_visible_follow_up_once_even_if_the_marker_persists(self):
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler._recall_kibo = task.next_frame
         combat = Mock()
@@ -2058,12 +2087,12 @@ class TestHuntSequence(unittest.TestCase):
         with patch("src.route.shiny_scheduler.minimap_heading", return_value=None):
             self.assertTrue(scheduler._clear_site())
         self.assertEqual(combat.combat_once.call_count, 2)
-        self.assertEqual(combat.acquire_target.call_count, 3)
+        self.assertEqual(combat.acquire_target.call_count, 9)
         self.assertEqual(task._route_turn.call_count, 3)
         task._pulse.assert_not_called()
 
     def test_sweep_adapts_to_a_different_mouse_sensitivity_without_extra_turns(self):
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler._recall_kibo = task.next_frame
         scheduler.combat = Mock()
@@ -2073,8 +2102,19 @@ class TestHuntSequence(unittest.TestCase):
             scheduler._clear_site()
         self.assertEqual(task._route_turn.call_args_list, [call(1170, 0), call(585, 0), call(878, 0)])
 
+    def test_sweep_retries_lost_mouse_turn_only_while_heading_is_unchanged(self):
+        task = self._hunt_task()
+        scheduler = ShinyScheduler(task, None)
+        task.loop.side_effect = None
+        task.loop.return_value = [task.next_frame.return_value] * 5
+        task.active_time.side_effect = [0, 0.1, 0.6, 0.6]
+        with patch("src.route.shiny_scheduler.minimap_heading", side_effect=[12, 12, 102]):
+            _, observed = scheduler._turn_view(12, 1170)
+        self.assertEqual(observed, 102)
+        self.assertEqual(task._route_turn.call_args_list, [call(1170, 0)] * 2)
+
     def test_sweep_stops_on_focus_loss(self):
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler._recall_kibo = task.next_frame
         scheduler.combat = Mock()
@@ -2090,7 +2130,7 @@ class TestHuntSequence(unittest.TestCase):
         task._pulse.assert_not_called()
 
     def test_lock_on_a_neutral_kibo_dispatches_combat_before_any_attack(self):
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler.combat = Mock()
         world = np.zeros((1080, 1920, 3), np.uint8)
@@ -2111,9 +2151,9 @@ class TestHuntSequence(unittest.TestCase):
         empty = np.zeros((1080, 1920, 3), np.uint8)
         locked = empty.copy()
         locked[246:334, 720:840] = cv2.imread(str(FIXTURES / "kibo/locked_butterfly.png"))
-        for frames, clicks in (([locked], 0), ([empty, locked], 1)):
+        for frames, clicks in (([locked], 0), ([empty, locked], 1), ([empty, empty, locked], 2)):
             with self.subTest(clicks=clicks):
-                task = Mock(tr=str)
+                task = self._hunt_task()
                 task.next_frame.side_effect = frames
                 scheduler = ShinyScheduler(task, None)
                 scheduler.combat = Mock()
@@ -2123,7 +2163,7 @@ class TestHuntSequence(unittest.TestCase):
                 scheduler.combat.combat_once.assert_called_once_with(raise_if_not_found=False)
 
     def test_arrival_in_combat_dispatches_before_search_inputs(self):
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler.combat = Mock()
         frame = np.zeros((540, 960, 3), np.uint8)
@@ -2204,7 +2244,7 @@ class TestHuntSequence(unittest.TestCase):
                             combat.on_combat_check()
 
     def test_obstructed_target_moves_before_retry_and_stops_after_both_flanks(self):
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler.combat = Mock()
         scheduler.combat.combat_once.return_value = True
@@ -2224,7 +2264,7 @@ class TestHuntSequence(unittest.TestCase):
             task._pulse.assert_not_called()
 
     def test_hidden_hud_stops_search_before_input(self):
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler.combat = Mock()
         field = np.zeros((540, 960, 3), np.uint8)
@@ -2239,7 +2279,7 @@ class TestHuntSequence(unittest.TestCase):
         frame = np.zeros((540, 960, 3), np.uint8)
         for riding in (False, True, None):
             with self.subTest(riding=riding):
-                task = Mock(tr=str)
+                task = self._hunt_task()
                 scheduler = ShinyScheduler(task, None)
                 scheduler.combat = Mock()
                 task._map_hud.return_value = False
@@ -2255,7 +2295,7 @@ class TestHuntSequence(unittest.TestCase):
                 ):
                     if riding is False:
                         self.assertFalse(scheduler._search_view(frame))
-                        scheduler.combat.acquire_target.assert_called_once_with()
+                        self.assertEqual(scheduler.combat.acquire_target.call_count, 3)
                     else:
                         with self.assertRaises(RouteNavigationError):
                             scheduler._search_view(frame)
@@ -2311,7 +2351,7 @@ class TestHuntSequence(unittest.TestCase):
                     self.assertEqual(combat.detect_in_combat(), now < 1.5)
 
     def test_shiny_after_lock_on_stops_before_attack(self):
-        task = Mock(tr=str)
+        task = self._hunt_task()
         scheduler = ShinyScheduler(task, None)
         scheduler.combat = Mock()
         task.next_frame.return_value = np.zeros((540, 960, 3), np.uint8)
@@ -2325,7 +2365,7 @@ class TestHuntSequence(unittest.TestCase):
         empty = np.zeros((540, 960, 3), np.uint8)
         for frames, clicks in (([], 0), ([empty], 1)):
             with self.subTest(clicks=clicks):
-                task = Mock(tr=str)
+                task = self._hunt_task()
                 task.next_frame.side_effect = [*frames, RoutePause("found", empty)]
                 scheduler = ShinyScheduler(task, None)
                 scheduler.combat = Mock()

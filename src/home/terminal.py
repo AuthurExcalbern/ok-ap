@@ -98,10 +98,8 @@ class TerminalState:
 
     slots: list[Slot] = field(default_factory=list)
     next_check: float = 0
-    receipts: dict[str, str] = field(default_factory=dict)
     issued: list[int] = field(default_factory=list)
     account: str = ""
-    account_review: bool = False
     saved_rules: dict[str, dict[int, Rule]] = field(default_factory=dict)
     deliver_after: int = 0
     delivery_orders: list[Order] = field(default_factory=list)
@@ -127,23 +125,15 @@ class TerminalState:
             raise ValueError("Home ledger already in use")
         self.account = account
 
-    def begin_switch(self):
-        if self.unsettled:
-            raise ValueError("Unsettled home requests")
-        self.account_review = True
-        self.stale = True
-
     def rebind(self, account):
-        if account == self.account and not self.account_review:
+        if account == self.account:
             return
         if self.unsettled:
             raise ValueError("Unsettled home requests")
-        if self.account != account:
-            if self.rules:
-                self.saved_rules[self.account] = self.rules
-            self.rules = self.saved_rules.pop(account, {})
+        if self.rules:
+            self.saved_rules[self.account] = self.rules
+        self.rules = self.saved_rules.pop(account, {})
         self.account = account
-        self.account_review = False
         self.updated = 0
         self.stale = True
         self.stock.clear()
@@ -152,17 +142,13 @@ class TerminalState:
         self.equip_stock.clear()
         self.equip_requests.clear()
         self.issued.clear()
-        self.receipts.clear()
         self.next_check = 0
 
-    def queue_order(self, member, operation, item, quantity, *, kiln=False):
-        if self.receipts.get(member) == operation:
-            return True
+    def queue_order(self, member, item, quantity, *, kiln=False):
         if any(r.owner == member for r in self.pending):
             return False
         self.request(item, quantity, "queue", kiln=kiln)
         self.requests[-1].owner = member
-        self.receipts[member] = operation
         return True
 
     @property
@@ -385,10 +371,8 @@ class TerminalStore:
                 updated=data["updated"],
                 slots=[Slot(**row) for row in data.get("slots", [])],
                 next_check=data.get("next_check", 0),
-                receipts=data.get("receipts", {}),
                 issued=data.get("issued", []),
                 account=data.get("account", ""),
-                account_review=data.get("account_review", False),
                 saved_rules={
                     owner: {int(key): Rule(**value) for key, value in rules.items()}
                     for owner, rules in data.get("saved_rules", {}).items()
@@ -422,15 +406,11 @@ class TerminalStore:
                 or (state.delivery_orders and reserved != state.delivery)
                 or ("delivery_orders" in data and state.deliver_after not in (0, len(state.delivery_orders)))
                 or not isinstance(state.account, str)
-                or type(state.account_review) is not bool
                 or state.account in state.saved_rules
-                or (state.account_review and state.unsettled)
                 or len({row.id for row in state.slots}) != len(state.slots)
                 or any(
                     not isinstance(row.id, str) or not row.id or row.baseline != state.updated for row in state.slots
                 )
-                or not isinstance(state.receipts, dict)
-                or any(not isinstance(v, str) for v in state.receipts.values())
                 or not isinstance(state.issued, list)
                 or any(k not in TERMINAL_RECIPES for k in state.issued)
                 or type(state.next_check) not in (int, float)
@@ -534,21 +514,19 @@ class TerminalStore:
             lock.unlock()
 
     @contextmanager
-    def edit(self, *, allow_review=False, account=None):
+    def edit(self, *, account=None):
         with self._lock, self._write_lock():
             state = self.read()
-            if (state.account_review and not allow_review) or (account is not None and state.account != account):
+            if account is not None and state.account != account:
                 raise ValueError("Home account confirmation required")
             yield state
             self.path.parent.mkdir(exist_ok=True, parents=True)
             data = {
                 "version": 2,
                 "account": state.account,
-                "account_review": state.account_review,
                 "saved_rules": {
                     owner: {k: asdict(v) for k, v in rules.items()} for owner, rules in state.saved_rules.items()
                 },
-                "receipts": state.receipts,
                 "issued": state.issued,
                 "slots": [asdict(row) for row in state.slots],
                 "next_check": state.next_check,

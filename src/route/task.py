@@ -82,11 +82,11 @@ class BaseRouteTask(RouteNavigationMixin, BaseGameTask):
             self.scheduler.before_input()
         return super().send_key(*args, **kwargs)
 
-    def _wait_arrival_hud(self, *, after_click=0.0):
+    def _arrival_hud(self, *, first_frame=None, area=None, point=None):
         # Only a stationary travel wait can tolerate missing frames. Keep inspecting every valid frame.
         self._waiting_for_arrival = True
         try:
-            super()._wait_arrival_hud(after_click=after_click)
+            super()._arrival_hud(first_frame=first_frame, area=area, point=point)
         finally:
             self._waiting_for_arrival = False
 

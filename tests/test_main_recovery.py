@@ -25,13 +25,14 @@ class TestMainRecovery(unittest.TestCase):
         self.now = 0.0
         task.active_time = lambda: self.now
         task.sleep = self.advance_time
+        task.is_loading_screen = lambda frame=None: False
         task.next_frame = object
         return task
 
     def loading_task(self):
         task = self.navigation_task()
         task.is_loading_screen = lambda frame=None: self.now < 40
-        task.ui_page_appear = lambda page: page is page_main
+        task._ui_page_appear_in_frame = lambda page, frame: page is page_main
         return task
 
     def test_login_can_load_for_more_than_thirty_seconds(self):
@@ -83,7 +84,7 @@ class TestMainRecovery(unittest.TestCase):
 
         task.next_frame = next_frame
         task.is_loading_screen = lambda frame: visible == "loading"
-        task.ui_page_appear = lambda page: page is visible
+        task._ui_page_appear_in_frame = lambda page, frame: page is visible
         task.box_of_screen = lambda *bounds: bounds
         clicked = []
         task.click = Mock(side_effect=lambda box: clicked.append(visible))
@@ -111,7 +112,7 @@ class TestMainRecovery(unittest.TestCase):
                 (67.6, page_main),
             ]
         )
-        self.assertEqual(clicked, [page_login, page_small_month_card, page_claim_popup])
+        self.assertEqual(clicked, [page_login, page_small_month_card, page_small_month_card, page_claim_popup])
         self.assertEqual(self.now, 67.6)
 
     def test_card_may_have_disappeared_before_detection(self):
@@ -154,16 +155,16 @@ class TestMainRecovery(unittest.TestCase):
         )
         self.assertEqual(clicked, [page_claim_popup])
 
-    def test_missing_reward_obeys_timeout_without_repeated_clicks(self):
+    def test_persistent_card_retries_until_active_timeout(self):
         task = self.navigation_task()
-        task.is_loading_screen = lambda frame: False
-        task.ui_page_appear = lambda page: page is page_small_month_card
+        task.is_loading_screen = lambda frame=None: False
+        task._ui_page_appear_in_frame = lambda page, frame: page is page_small_month_card
         task.box_of_screen = Mock()
         task.click = Mock()
         task.back = Mock()
         with self.assertRaises(WaitFailedException):
             task.ensure_main(time_out=6)
-        task.click.assert_called_once()
+        self.assertEqual(task.click.call_count, 4)
         task.back.assert_not_called()
         self.assertFalse(task._logged_in)
 
@@ -188,7 +189,7 @@ class TestMainRecovery(unittest.TestCase):
         self.assertFalse(task._logged_in)
 
     def test_stops_after_first_handled_popup(self):
-        task = object.__new__(BaseGameTask)
+        task = self.navigation_task()
         task.ui_ensure = Mock(side_effect=PageNotFoundError())
         task.handle_login = Mock(return_value=False)
         task.handle_confirm = Mock(return_value=True)
@@ -199,13 +200,16 @@ class TestMainRecovery(unittest.TestCase):
         task.handle_claim_popup.assert_not_called()
         task.back.assert_not_called()
 
-    def test_unknown_page_uses_back_when_nothing_handled(self):
-        task = object.__new__(BaseGameTask)
+    def test_unknown_page_uses_back_only_when_close_is_visible(self):
+        task = self.navigation_task()
         task.ui_ensure = Mock(side_effect=PageNotFoundError())
         task.handle_login = Mock(return_value=False)
         task.handle_confirm = Mock(return_value=False)
         task.handle_claim_popup = Mock(return_value=False)
         task.sleep = Mock()
         task.back = Mock()
+        task.find_one = Mock(side_effect=[None, object()])
+        self.assertFalse(task._ensure_main(True))
+        task.back.assert_not_called()
         self.assertFalse(task._ensure_main(True))
         task.back.assert_called_once_with()

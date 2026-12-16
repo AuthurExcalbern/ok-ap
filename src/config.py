@@ -86,9 +86,6 @@ class AppConfig(TypedDict):
     blur_area: Callable[[int, int], list[Box]]
     screenshot_processor: Callable[[np.ndarray], np.ndarray]
     gui_icon: str
-    wait_until_before_delay: int | float
-    wait_until_check_delay: int | float
-    wait_until_settle_time: int | float
     ocr: dict[str, OcrBackendConfig]
     item_map: ItemMapConfig
     windows: WindowsConfig
@@ -153,9 +150,6 @@ config: AppConfig = {
     "blur_area": blur_area,  # 实时 OLED 遮挡；在基础选项中独立开关。
     "screenshot_processor": make_bottom_left_black,  # 在截图的时候对frame进行修改, 可选
     "gui_icon": "icons/icon.png",  # 窗口图标, 最好不需要修改文件名
-    "wait_until_before_delay": 0,
-    "wait_until_check_delay": 0,
-    "wait_until_settle_time": 0,  # 调用 wait_until时候, 在第一次满足条件的时候, 会等待再次检测, 以避免某些滑动动画没到预定位置就在动画路径中被检测到
     "ocr": {
         "default": {
             "lib": "onnxocr",

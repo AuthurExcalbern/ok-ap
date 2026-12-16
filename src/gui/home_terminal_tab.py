@@ -48,7 +48,6 @@ from src.home.terminal import (
     TerminalState,
     terminal_store,
 )
-from src.super_queue.store import RuntimeStore
 from src.tasks.onetime.home_inventory_task import HomeInventoryTask, HomeProductionTask
 
 _DANGER_EQUIP_STATUSES = frozenset({"原材料不足", "该套装或难度尚未解锁", "未找到配方", "未找到建筑"})
@@ -299,13 +298,6 @@ class HomeTerminalTab(CustomTab):
             self.message.setText(self.tr("无法读取家园终端数据。{error}").format(error=error))
             self.pages.setEnabled(False)
             self.refresh.setEnabled(False)
-            return
-        if state.account_review:
-            self.state = state
-            self.pages.setEnabled(False)
-            self.continue_button.setEnabled(False)
-            self.refresh.setEnabled(False)
-            self.message.setText(self.tr("请在超级队列的队列设置中确认账号并重新绑定家园终端。"))
             return
         if was_production and was_stopped and any(r.needs_review for r in state.equip_requests):
             self.message.setText(self.tr("请先在游戏中核对锻造队列，再点击「制作」确认。"))
@@ -654,8 +646,7 @@ class HomeTerminalTab(CustomTab):
             if isinstance(self._updating, HomeProductionTask):
                 self.message.setText(self.tr("请先停止正在运行的任务。"))
                 return
-            # The dialog can outlive a whole production run, including in another instance.
-            with RuntimeStore().claim(), self.store.edit(account=account) as state:
+            with self.store.edit(account=account) as state:
                 current = next((r for r in state.equip_requests if r.item == key), None)
                 if current != existing:
                     self.message.setText(self.tr("运行记录已变化，请重新核对。"))
@@ -906,7 +897,7 @@ class HomeTerminalTab(CustomTab):
         _restore_default_cursors(dialog)
         try:
             if dialog.exec():
-                with RuntimeStore().claim(), self.store.edit(account=account) as state:
+                with self.store.edit(account=account) as state:
                     state.cancel_pending()
                 self._tick(force=True)
         except (ValueError, OSError) as error:
@@ -947,7 +938,7 @@ class HomeTerminalTab(CustomTab):
         try:
             if not dialog.exec() or not self._ready():
                 return False
-            with RuntimeStore().claim(), self.store.edit(account=account) as state:
+            with self.store.edit(account=account) as state:
                 current = [r for r in state.equip_requests if r.needs_review]
                 if current != pending:
                     self.message.setText(self.tr("运行记录已变化，请重新核对。"))
@@ -967,10 +958,6 @@ class HomeTerminalTab(CustomTab):
             return
         task = self.get_task(HomeInventoryTask if refresh else HomeProductionTask)
         try:
-            current = self.store.read()
-            if current.account_review or current.account != self.state.account:
-                self.message.setText(self.tr("请核对账号与家园终端的归属。"))
-                return
             if refresh:
                 if (
                     self.executor.current_job
@@ -987,7 +974,6 @@ class HomeTerminalTab(CustomTab):
                 return
             self._track_update(task)
             if not self._active(task):
-                task.requested_account = current.account
                 start_task(task, self)
             self._page(self.tabs.current_key())
             self.timer.start()

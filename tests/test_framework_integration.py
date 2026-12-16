@@ -6,13 +6,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
-import numpy as np
 from ok import WaitFailedException, og
 from ok.core import start_controller
 from ok.device.DeviceManager import DeviceManager
-from ok.feature.Box import Box
 from ok.ui.qt.tasks import config_form
 from ok.ui.qt.tasks.tasks_page import TaskDetail
 from ok.util import win32_window as ok_win32_window
@@ -37,66 +35,14 @@ from src.tasks.trigger.auto_sprint_task import AutoSprintTask
 
 
 class TestFrameworkIntegration(unittest.TestCase):
-    def test_wait_until_refreshes_after_pre_action_and_yields_when_capture_is_unavailable(self):
-        executor = Mock(exit_event=Event(), wait_until_settle_time=0, pause_start=None)
+    def test_loop_reacquires_frames_and_obeys_active_timeout(self):
+        executor = Mock(exit_event=Event(), pause_start=None)
         task = BaseGameTask(executor, SimpleNamespace(tr=str))
-        executor.condition.return_value = True
-        self.assertTrue(task.wait_until(executor.condition, time_out=1, pre_action=executor.prepare))
-        self.assertEqual(executor.method_calls[-3:], [call.prepare(), call.next_frame(), call.condition()])
-
-        executor.reset_mock()
-        executor.can_capture.return_value = False
-        executor.condition.return_value = False
-        with (
-            patch.object(task, "active_time", side_effect=[0, 0, 1]),
-            self.assertRaises(WaitFailedException),
-        ):
-            task.wait_until(executor.condition, time_out=1, refresh_frame=False, raise_if_not_found=True)
-        executor.next_frame.assert_not_called()
-        self.assertEqual(executor.reset_scene.call_count, 2)
-        executor._wait_for_activity.assert_called_once_with(0.05)
-
-    def test_wait_until_finishes_confirming_a_match_found_before_timeout(self):
-        executor = Mock(exit_event=Event(), wait_until_settle_time=1, pause_start=None)
-        task = BaseGameTask(executor, SimpleNamespace(tr=str))
-        # wait_action_result 使用相同的等待和稳定时长。每次取帧消耗 0.6 秒。
-        executor.condition.side_effect = ["first", "second", "stable"]
-        with patch.object(task, "active_time", side_effect=lambda: executor.next_frame.call_count * 0.6):
-            self.assertEqual(task.wait_until(executor.condition, time_out=1), "stable")
-
-        executor.reset_mock()
-        executor.condition.side_effect = ["first", None]
-        with patch.object(task, "active_time", side_effect=lambda: executor.next_frame.call_count * 0.6):
-            self.assertIsNone(task.wait_until(executor.condition, time_out=1, post_action=executor.retry))
-        executor.retry.assert_called_once_with()
-
-    def test_wait_click_ocr_uses_fresh_region_for_both_attempts_and_keeps_alt_click(self):
-        executor = Mock(
-            config=config,
-            exit_event=Event(),
-            wait_until_settle_time=0,
-            pause_start=None,
-            ocr_po_translation=None,
-            text_fix={},
-            debug=False,
-        )
-        executor.blocked_by_pause.return_value = False
-        executor.method.region_size = (1920, 1080)
-        executor.method.get_region.return_value = np.zeros((20, 60, 3), dtype=np.uint8)
-        recognize = executor.ocr_lib.return_value.ocr
-        recognize.return_value = [[("ready", 0.99)]]
-        task = BaseGameTask(executor, SimpleNamespace(tr=str))
-        box = Box(10, 40, 60, 20)
-        with patch.object(task, "click_with_alt") as click, patch.object(task, "sleep") as sleep:
-            result = task.wait_click_ocr(
-                box=box, match="ready", time_out=1, fresh_region=True, det=False, recheck_time=0.2, alt=True
-            )
-        executor.next_frame.assert_not_called()
-        self.assertEqual(executor.method.get_region.call_args_list, [call(box, (1920, 1080))] * 2)
-        self.assertEqual([args.kwargs for args in recognize.call_args_list], [{"det": False, "cls": False}] * 2)
-        sleep.assert_called_once_with(0.2)
-        click.assert_called_once_with(result, after_sleep=0)
-        self.assertEqual((result[0].name, result[0].x, result[0].y), ("ready", 10, 40))
+        executor.next_frame.side_effect = ["source", None, "target"]
+        with patch.object(task, "active_time", side_effect=lambda: executor.next_frame.call_count * 0.4):
+            self.assertEqual(list(task.loop(1, raise_if_time_out=False)), ["source", None, "target"])
+        with self.assertRaises(WaitFailedException):
+            next(task.loop(0, raise_if_time_out=WaitFailedException("timeout")))
 
     def test_minigame_form_shows_options_for_each_enabled_game(self):
         app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])

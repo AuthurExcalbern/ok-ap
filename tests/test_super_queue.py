@@ -5,10 +5,11 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from src.super_queue.model import PRODUCTION, Member, Plan, Schedule
 from src.super_queue.scheduler import Defer, Done, Entry, Scheduler, State, Yield
-from src.super_queue.store import RuntimeStore, legacy_plans, load_plan, save_plan
+from src.super_queue.store import TimingStore, legacy_plans, load_plan, save_plan
 
 
 class QueueTests(unittest.TestCase):
@@ -21,7 +22,13 @@ class QueueTests(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        self.store = RuntimeStore(self.root / "state.json")
+        self.timing = self.root / "timing.json"
+        self.enterContext(patch("src.super_queue.store.QUEUE_TIMING_FILE", self.timing))
+
+    def restart(self, queue):
+        plan = queue.state.plan
+        TimingStore(plan).save(queue.state.history)
+        return Scheduler(State(plan, history=TimingStore(plan).load()))
 
     def pick(self, minutes, expected, entry=Entry.START, production=False):
         now = self.now + minutes * 60
@@ -31,7 +38,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(run.entry, entry)
         return run
 
-    def test_preemption_and_restart(self):
+    def test_preemption_within_one_launch(self):
         self.queue.state.cursor = 1
         home = self.pick(0, PRODUCTION, production=True)
         self.queue.apply(home, Defer(self.now + 360, {"batch": "x"}), self.now)
@@ -42,10 +49,6 @@ class QueueTests(unittest.TestCase):
         route = self.pick(4, self.b)
         self.assertEqual(self.queue.select(self.now + 360, above=1), PRODUCTION.id)
         self.queue.apply(route, Yield({"subroute": 2}), self.now + 360)
-        self.store.save(self.queue.state)
-        state = self.store.read()
-        assert state
-        self.queue = Scheduler(state)
         wake = self.pick(6, PRODUCTION, Entry.WAKE)
         self.assertEqual(wake.id, home.id)
         self.queue.apply(wake, Done(), self.now + 420)
@@ -98,30 +101,59 @@ class QueueTests(unittest.TestCase):
             run = q.acquire(q.select(self.now), self.now)
             end = self.now + duration
             q.apply(run, Done(), end)
-            self.store.save(q.state)
-            saved = self.store.read()
-            assert saved
-            q = Scheduler(saved)
+            q = self.restart(q)
             self.assertEqual(q.select(end), self.a.id)
             self.assertEqual(q.state.history[timed.id].last_slot, end - 5)
             self.assertEqual(q.select(end + 55), timed.id)
 
-    def test_switching_plans_preserves_history_per_account_and_schedule(self):
-        plan = replace(self.plan, account="first", members=(self.b,))
+    def test_new_launch_keeps_only_times_and_discards_pending_work(self):
         now = self.now + 240
-        q = Scheduler(State(plan))
-        q.apply(q.acquire(q.select(now), now), Done(), now + 1)
-        for other in (Plan((self.b,), offset=0, account="first"), replace(plan, account="second")):
-            q = Scheduler(q.state.switch_plan(other, "pc"))
-            self.assertEqual(q.select(now + 2), self.b.id)
-            self.store.save(q.state)
-            saved = self.store.read()
-            assert saved
-            edited = replace(plan, members=(replace(self.b, label="renamed"),))
-            q = Scheduler(saved.switch_plan(edited, "pc"))
-            self.assertIsNone(q.select(now + 3))
-            self.assertEqual(q.state.history[self.b.id].last_slot, now)
+        q = self.queue
+        q.fail(q.acquire(self.b.id, now), now + 1, "error", permanent=True)
+        q.apply(q.acquire(self.a.id, now + 1), Defer(now + 30, {"point": 3}), now + 1)
+        q = self.restart(q)
+        self.assertEqual(
+            list(json.loads(self.timing.read_bytes()).values()), [{"last_slot": now, "start": now, "end": now + 1}]
+        )
+        self.assertEqual((q.state.cycle, q.state.cursor), (1, 0))
+        self.assertFalse(q.state.runs or q.state.events)
+        self.assertEqual(q.select(now + 2), self.a.id)
         self.assertEqual(q.select(now + 86400), self.b.id)
+        self.assertEqual(q.acquire(self.a.id, now + 2).entry, Entry.START)
+
+    def test_times_follow_the_same_plan_account_row_and_trigger(self):
+        now = self.now + 240
+        plan = replace(self.plan, account="first")
+        for other in (
+            plan,
+            Plan((self.b,), offset=0, account="first"),
+            replace(plan, account="second"),
+            replace(plan, members=(replace(self.b, target="C"),)),
+            replace(plan, members=(replace(self.b, schedule=Schedule(clock="10:03")),)),
+        ):
+            q = Scheduler(State(other, history=TimingStore(other).load()))
+            self.assertEqual(q.select(now), self.b.id)
+            q.apply(q.acquire(self.b.id, now), Done(), now + 1)
+            TimingStore(other).save(q.state.history)
+        edited = replace(self.b, label="renamed", schedule=Schedule(clock="10:04", grace=900, weekday=2))
+        copy = Member("route", "B", schedule=edited.schedule)
+        plan = replace(plan, members=(edited, copy, self.a))
+        q = Scheduler(State(plan, history=TimingStore(plan).load()))
+        self.assertEqual(q.select(now + 2), copy.id)
+        self.assertEqual(q.state.history[edited.id].last_slot, now)
+
+    def test_once_daily_weekly_and_interval_advance_after_restart(self):
+        for mode, delay in (("once", None), ("daily", 86400), ("weekly", 604800), ("interval", 3600)):
+            with self.subTest(mode=mode):
+                schedule = Schedule(mode, "10:00", "2026-12-15", weekday=1)
+                m = replace(self.b, schedule=schedule)
+                q = Scheduler(State(Plan((m,), offset=0)))
+                q.apply(q.acquire(m.id, self.now), Done(), self.now + 1)
+                q = self.restart(q)
+                self.assertIsNone(q.select(self.now + 300))
+                self.assertEqual(q.next_at, self.now + delay if delay else None)
+                if delay:
+                    self.assertEqual(q.select(self.now + delay), m.id)
 
     def test_calendar_and_simultaneous_events(self):
         for mode in ("weekly", "once", "daily"):
@@ -133,7 +165,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.pick(4, self.a, Entry.WAKE).id, a.id)
         q.apply(a, Defer(self.now + 500, {}), self.now + 240)
         self.assertEqual(self.pick(4, self.b).entry, Entry.START)
-        self.assertEqual(a.generation, 2)
+        self.assertEqual(a.due, self.now + 500)
 
     def test_cooldowns_are_per_row_and_only_for_new_runs(self):
         x = replace(self.a, cooldown=1200, from_start=True)
@@ -145,12 +177,13 @@ class QueueTests(unittest.TestCase):
         self.assertIsNone(q.select(self.now + 100))
         self.assertEqual(q.next_at, self.now + 120)
         q.apply(self.pick(2, y, Entry.WAKE), Done(), self.now + 720)
+        q = self.queue = self.restart(q)
         self.assertIsNone(q.select(self.now + 1199))
         self.assertEqual(q.next_at, self.now + 1200)
         q.apply(self.pick(20, x), Done(), self.now + 1200)
         self.pick(32, y)
 
-    def test_retry_is_bounded_and_uncertain_actions_are_not_replayed(self):
+    def test_retry_is_bounded(self):
         q = self.queue
         run = self.pick(0, self.a)
         for now, delay in ((self.now, 5), (self.now + 5, 30)):
@@ -160,31 +193,9 @@ class QueueTests(unittest.TestCase):
             self.assertIs(q.acquire(q.select(now + delay), now + delay), run)
         q.fail(run, self.now + 35, "read")
         self.assertNotIn(self.a.id, q.state.runs)
-        unsafe = self.pick(2, self.a)
-        unsafe.unsafe = True
-        self.store.save(q.state)
-        state = self.store.read()
-        assert state
-        q = Scheduler(state)
-        q.recover(self.now + 135)
-        self.assertIsNone(q.select(self.now + 135))
-        self.assertEqual(q.state.runs[self.a.id].phase, "review")
+        self.assertEqual(q.state.history[self.a.id].result, "failed")
 
     def test_store_and_import(self):
-        with self.store.claim():
-            with self.assertRaises(BlockingIOError), RuntimeStore(self.store.path).claim():
-                self.fail("duplicate writer")
-            self.store.save(self.queue.state)
-            self.queue.state.cycle += 1
-            self.store.save(self.queue.state)
-            backup = RuntimeStore(self.store.backup).read()
-            assert backup
-            self.assertEqual(backup.cycle, 1)
-        raw = json.loads(self.store.path.read_text())
-        raw["data"]["cycle"] = 20
-        self.store.path.write_text(json.dumps(raw))
-        with self.assertRaises(ValueError):
-            self.store.read()
         file = self.root / "plans.json"
         self.assertTrue(save_plan("one", self.plan, file))
         self.assertFalse(save_plan("one", Plan(), file))
@@ -196,22 +207,28 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Plan.parse(asdict(self.plan) | {"members": [asdict(self.a)] * 2})
 
-    def test_invalid_promise_cannot_clear_uncertainty(self):
+    def test_obsolete_resume_option_is_ignored_and_not_saved(self):
+        path = self.root / "plans.json"
+        path.write_text(json.dumps({"old": asdict(self.plan) | {"auto_resume": True}}))
+        loaded = load_plan("old", path)
+        self.assertEqual(loaded, self.plan)
+        save_plan("old", loaded, path, overwrite=True)
+        self.assertNotIn("auto_resume", json.loads(path.read_text())["old"])
+
+    def test_deferred_visit_must_be_in_the_future(self):
         run = self.pick(0, self.a)
-        run.unsafe = True
         with self.assertRaises(ValueError):
             self.queue.apply(run, Defer(self.now, {}), self.now)
-        self.assertTrue(run.unsafe)
 
     def test_scheduled_pending_order_consumes_slot_without_starting_cooldown(self):
         m = Member("order", "123", schedule=Schedule(clock="10:00"), cooldown=60)
         q = Scheduler(State(Plan((m,), offset=0)))
         self.assertIsNone(q.select(self.now, blocked={m.id}))
-        self.assertIsNone(q.select(self.now + 5))
         history = q.state.history[m.id]
         self.assertEqual(history.result, "pending")
         self.assertIsNone(history.start)
         self.assertIsNone(history.end)
+        self.assertIsNone(self.restart(q).select(self.now + 5))
 
     def test_recurring_cooldown_does_not_replay_consumed_slot(self):
         rule = Schedule(clock="10:00", day="2026-12-15", mode="interval", interval=60)
@@ -219,35 +236,23 @@ class QueueTests(unittest.TestCase):
         q = Scheduler(State(Plan((member,), offset=0)))
         q.apply(q.acquire(member.id, self.now), Done(), self.now + 5)
         self.assertIsNone(q.select(self.now + 60))
+        q = self.restart(q)
         self.assertIsNone(q.select(self.now + 100))
         self.assertEqual(q.select(self.now + 120), member.id)
 
-    def test_invalid_snapshot_does_not_overwrite_backup(self):
-        self.store.save(self.queue.state)
-        self.queue.state.cycle += 1
-        self.store.save(self.queue.state)
-        original = self.store.backup.read_bytes()
-        self.store.path.unlink()
-        with self.assertRaises(ValueError):
-            self.store.read()
-        self.assertEqual(original, self.store.backup.read_bytes())
-
-    def test_72_hours_of_restarts_do_not_duplicate_or_grow_history(self):
+    def test_72_hours_of_events_have_bounded_history(self):
         rule = Schedule(mode="interval", day="2026-12-15", clock="10:00", interval=900)
         q = Scheduler(State(Plan((replace(self.a, cooldown=240), replace(self.b, schedule=rule)), offset=0)))
         count = 0
         for index in range(72 * 60):
             now = self.now + index * 60
-            if index % 60 == 0:
-                q = Scheduler(State.parse(q.snapshot()))
             if key := q.select(now):
                 count += int(key == self.b.id)
                 q.apply(q.acquire(key, now), Done(), now + 10)
             self.assertLessEqual(len(q.state.events), 60)
         self.assertEqual(count, 72 * 4)
 
-    def test_seven_days_of_mixed_wakes_restores_and_transient_faults(self):
-        """Run a ten-second clock and round-trip JSON throughout one week."""
+    def test_seven_days_of_mixed_wakes_yields_and_transient_faults(self):
         start = self.now
         loop = Member("route", "demo", cooldown=15)
         a = Member("patrol", "demo", cooldown=35)
@@ -257,10 +262,6 @@ class QueueTests(unittest.TestCase):
         observed = set()
         for idx in range(7 * 8640):
             now = start + idx * 10
-            if idx % 193 == 7:
-                q = Scheduler(State.parse(json.loads(json.dumps(q.snapshot()))))
-                q.recover(now)
-                c["reload"] += 1
             key = q.select(now, production=True)
             if key is None:
                 continue
@@ -291,4 +292,3 @@ class QueueTests(unittest.TestCase):
         self.assertGreater(c["wake"], 0)
         self.assertGreater(c["fault"], 0)
         self.assertGreater(c["resume"], 0)
-        self.assertGreater(c["reload"], 300)

@@ -6,7 +6,6 @@ import cv2
 import numpy as np
 from ok import TaskDisabledException, WaitFailedException
 from ok.feature.FeatureSet import FeatureSet
-from ok.task.TaskExecutor import TaskExecutor
 
 from src.config import config
 from src.data.feature_list import FeatureList
@@ -67,7 +66,7 @@ class TestHomeDailyFlow(unittest.TestCase):
 
     def test_seed_storage_timeout_never_clicks_add(self):
         self.home.config["自动添加种子"] = True
-        self.home.wait_feature = Mock(side_effect=[True, WaitFailedException("storage")])
+        self.home.loop = Mock(side_effect=WaitFailedException("storage"))
         self.home.click = Mock()
         with self.assertRaises(WaitFailedException):
             self.home.run()
@@ -262,45 +261,63 @@ class TestHomeHarvest(unittest.TestCase):
     def test_add_seeds_retries_each_entry_until_the_next_page_appears(self):
         hut = _imread(SCREENSHOTS / "home_seed_manage.png")
         storage = _imread(SCREENSHOTS / "home_seed_storage.png")
-        executor = Mock(feature_set=self.templates, wait_until_settle_time=0)
+        executor = Mock(feature_set=self.templates, pause_start=None)
         executor.method.height, executor.method.width = self.home.shape[:2]
         executor.device_manager.supported_ratio = 16 / 9
         executor.exit_event.is_set.return_value = False
         executor.frame = self.home
-        frames = iter([self.home, hut, hut, storage])
+        frames = iter([self.home, self.home, hut, hut] + [storage] * 8)
 
         def next_frame():
             executor.frame = next(frames)
             return executor.frame
 
         executor.next_frame.side_effect = next_frame
-        executor.wait_condition.side_effect = lambda *args, **kwargs: TaskExecutor.wait_condition(
-            executor, *args, **kwargs
-        )
         task = HomeDailyTask(executor, Mock())
         task.ui_ensure = Mock(return_value=True)
         task.click_box = Mock()
         actions = Mock()
         task.click = actions.click
         task.sleep = actions.sleep
-        actions.sleep.side_effect = lambda _: self.assertIs(executor.frame, storage)
+        task.active_time = lambda: executor.next_frame.call_count * 0.6
         task._add_seeds()
-        self.assertEqual(actions.mock_calls, [call.sleep(1), call.click(0.884, 0.896, after_sleep=1)])
+        self.assertGreater(task.click.call_count, 1)
+        self.assertTrue(all(c == call(0.884, 0.896, after_sleep=0.6) for c in task.click.call_args_list))
         self.assertEqual(
             [c.args[0].name for c in task.click_box.call_args_list],
             [FeatureList.home_farm_hut] * 2 + [FeatureList.home_seed_manage] * 2,
         )
         task.ui_ensure.assert_called_once_with(page_home)
 
+    def test_seed_storage_keeps_retrying_while_space_and_backpack_seeds_are_visible(self):
+        from src.image.seed_shop import storage_state
+
+        storage = _imread(SCREENSHOTS / "home_seed_storage.png")
+        partial = storage.copy()
+        partial[661:688, 1310:1384] = 235
+        empty = partial.copy()
+        empty[1004:1030, 299:413] = 235
+        empty[928:1008, 1656:1736] = 155
+        for size in ((1920, 1080), (1280, 720), (2560, 1440)):
+            self.assertEqual(storage_state(cv2.resize(storage, size)), (True, True, True))
+            self.assertEqual(storage_state(cv2.resize(partial, size)), (True, False, True))
+            self.assertEqual(storage_state(cv2.resize(empty, size)), (False, False, False))
+        task = Mock()
+        task.is_loading_screen.return_value = False
+        task.loop.return_value = [partial] * 9 + [None, empty, empty, partial]
+        task.active_time.side_effect = range(0, 30, 2)
+        HomeDailyTask._add_seeds(task)
+        self.assertEqual(task.click.call_count, 9)
+
     def test_seed_storage_returns_through_farm_hut(self):
         Page.init_connection(page_main)
         self.assertIs(page_home_seed_storage.parent, page_home_farm_hut)
         self.assertIs(page_home_farm_hut.parent, page_home)
 
-    def test_claim_leaves_building_list_once_before_opening_home(self):
+    def test_claim_retries_escape_before_opening_home(self):
         grid = _imread(SCREENSHOTS / "home_buildings_idle.png")
-        task = self.claim_frames(grid, self.home)
-        task.send_key.assert_called_once_with("esc", after_sleep=0)
+        task = self.claim_frames(grid, grid, self.home)
+        self.assertEqual(task.send_key.call_args_list, [call("esc", after_sleep=0.6)] * 2)
         task.ui_goto.assert_called_once_with(page_home, interval=1.5)
         self.claim_frames(self.home).send_key.assert_not_called()
 
@@ -418,14 +435,14 @@ class TestHomeHarvest(unittest.TestCase):
         self.assertEqual(
             clicked,
             [
-                FeatureList.home_building_claim,
+                *[FeatureList.home_building_claim] * 3,
                 FeatureList.home_claim_cross,
-                FeatureList.home_ranch_claim,
+                *[FeatureList.home_ranch_claim] * 3,
                 FeatureList.home_claim_cross,
             ],
         )
 
-    def test_unresponsive_claim_spot_is_ignored_after_one_attempt(self):
+    def test_unresponsive_claim_spot_is_retried_before_the_next(self):
         # Only a sustained lack of response should allow the next claim.
         task = self.claim_frames(
             *([self.home] * 11),
@@ -439,7 +456,7 @@ class TestHomeHarvest(unittest.TestCase):
         self.assertEqual(
             clicked,
             [
-                FeatureList.home_building_claim,
+                *[FeatureList.home_building_claim] * 5,
                 FeatureList.home_ranch_claim,
                 FeatureList.home_claim_cross,
             ],

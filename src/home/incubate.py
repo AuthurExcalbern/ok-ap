@@ -1,4 +1,4 @@
-"""孵化桩补蛋。每次开工只点击一次，确认空位减少后再选下一颗。"""
+"""孵化桩补蛋。同一颗蛋的选择和开工逐帧核实，确认空位减少后再选下一颗。"""
 
 import re
 
@@ -26,87 +26,129 @@ class HatchIncubator(HatchCollector):
         self._occupied_prefix = self.started
         frame, free = self._queue()
         for _ in range(free):
-            if not self._start_next(frame, free):
+            if not (egg := self._select_next(frame, free)):
                 break
-            frame, free = self._queue(after_start=free)
+            frame, free = self._queue(after_start=free, egg=egg)
             self.started += 1
             self.task.logger.info(f"自动孵蛋：已放入 {self.started} 颗，本桩剩余 {free} 个空位")
 
-    def _queue(self, *, after_start: int | None = None):
-        """连续两帧确认空位。点击开始后才允许处理星结卡弹窗，并要求恰好减少一个空位。"""
+    def _queue(self, *, after_start: int | None = None, egg: Egg | None = None):
+        """空位连续两帧恰好减少一个才记账。出现消耗弹窗或空位变化后不再点开始。"""
         task = self.task
-        toggled = confirmed = False
         previous = None
+        retry_at = 0.0
+        submitted = False
+        changed = False
+        slot_changed = False
         for frame in task.loop(10, raise_if_time_out=False):
-            if frame is not None and self.nav.on_building(frame, self.building) and not self._notice_visible(frame):
+            if frame is None:
+                previous = None
+                continue
+            if self.nav.on_building(frame, self.building) and not self._notice_visible(frame):
                 free = count_idle_slots(task, frame)
-                if free == previous and (after_start is None or free == after_start - 1):
+                if (
+                    free is not None
+                    and free == previous
+                    and (after_start is None or (submitted and free == after_start - 1))
+                ):
                     return frame, free
+                if after_start is not None and free is not None and free != after_start:
+                    changed = slot_changed = True
+                if (
+                    egg is not None
+                    and not changed
+                    and free == previous == after_start
+                    and task.active_time() >= retry_at
+                    and self._ready(frame, egg)
+                ):
+                    task.click(0.82, 0.838, after_sleep=0)
+                    submitted = True
+                    retry_at = task.active_time() + 1.5
                 previous = free
             else:
                 previous = None
-                if (
-                    after_start is not None
-                    and frame is not None
-                    and not confirmed
-                    and (action := self._card_action(frame))
-                ):
-                    if action.name == FeatureList.confirm_button_2:
-                        task.click(action, after_sleep=0)
-                        confirmed = True
-                    elif not toggled:
-                        task.click(action, after_sleep=0)
-                        toggled = True
+                if submitted and not slot_changed and (action := self._card_action(frame)):
+                    changed = True
+                    task.click(action, after_sleep=0.5)
             task.sleep(0.12)
         if after_start is not None:
             raise WaitFailedException(task.tr("未能确认孵化已开始，已停止放入奇波蛋。"))
         raise WaitFailedException(task.tr("无法确认孵化桩的空位。"))
 
-    def _start_next(self, frame, free: int) -> bool:
-        task = self.task
-        if (scroll_position(frame) or 0) > 3:
-            task.scroll_relative(0.44, 0.49, 100, after_sleep=0.4)
-            frame, current = self._queue()
-            if current != free or (scroll_position(frame) or 0) > 3:
-                raise WaitFailedException(task.tr("无法确认孵化桩的空位。"))
+    def _scroll_eggs(self, position, free, *, top=False):
+        attempts = 0
+        for frame in self.task.loop(5, raise_if_time_out=False):
+            if frame is None or not self.nav.on_building(frame, self.building) or self._notice_visible(frame):
+                continue
+            if count_idle_slots(self.task, frame) != free:
+                continue
+            current = scroll_position(frame)
+            if current is None:
+                continue
+            if current <= 3 if top else current > position + 3:
+                return frame
+            if not top and attempts >= 3:
+                return None
+            self.task.scroll_relative(0.44, 0.49, 100 if top else -12, after_sleep=0.4)
+            attempts += 1
+        raise WaitFailedException(self.task.tr("无法确认孵化桩的空位。"))
+
+    def _select_next(self, frame, free: int) -> Egg | None:
+        if (position := scroll_position(frame)) is not None and position > 3:
+            frame = self._scroll_eggs(position, free, top=True)
         for page in range(self.MAX_EGG_SCROLLS + 1):
             position = scroll_position(frame)
             eggs = [e for e in visible_eggs(frame) if not e.busy and (self.include_special or not e.special)]
             for egg in eggs[self._occupied_prefix if page == 0 else 0 :]:
                 if self._preview(egg, free):
-                    task.click(0.82, 0.838, after_sleep=0)
-                    return True
-                # 运行前已被其他桩占用的蛋只有在预览时才能判断。本桩补下一颗时不再预览它。
+                    return egg
                 if page == 0:
                     self._occupied_prefix += 1
             if position is None or page == self.MAX_EGG_SCROLLS:
                 break
-            # 每次滚动不到三行，留出被上下边缘裁掉的格子。不能靠蛋壳图案判断触底。
-            task.scroll_relative(0.44, 0.49, -12, after_sleep=0.4)
-            frame, current = self._queue()
-            if current != free or scroll_position(frame) == position:
+            frame = self._scroll_eggs(position, free)
+            if frame is None:
                 break
-        return False
+        return None
 
     def _matches_text(self, frame, area, key):
         text = clean("".join(b.name for b in self.task.ocr(*area, frame=frame, threshold=0.6)))
         return any(re.search(p, text) for p in self.task.lang.home_production.matchers_for_all_locales(key))
 
+    def _ready(self, frame, egg):
+        return (
+            any(
+                e.selected
+                and not e.busy
+                and e.x == egg.x
+                and abs(e.y - egg.y) < 4
+                and e.special == egg.special
+                and (self.include_special or not e.special)
+                for e in visible_eggs(frame)
+            )
+            and has_card_cost(frame)
+            and self._matches_text(frame, (0.774, 0.811, 0.875, 0.864), "start_hatching")
+        )
+
     def _preview(self, egg: Egg, free: int) -> bool:
-        """别的桩占用时，蛋架没有状态条。只允许在当前选中格和右页都明确可开工时提交。"""
+        """只在仍能定位到原格时点选，等到右页也显示可开工。"""
         task = self.task
-        if not egg.selected:
-            task.click(egg.x / 1920, egg.y / 1080, after_sleep=0.25)
-        for frame in task.loop(3, raise_if_time_out=False):
-            if frame is not None and self.nav.on_building(frame, self.building) and not self._notice_visible(frame):
-                selected = next((e for e in visible_eggs(frame) if e.selected), None)
-                if selected and selected.x == egg.x and abs(selected.y - egg.y) < 4:
-                    if selected.busy or (selected.special and not self.include_special) or not has_card_cost(frame):
-                        return False
-                    if count_idle_slots(task, frame) == free and self._matches_text(
-                        frame, (0.774, 0.811, 0.875, 0.864), "start_hatching"
-                    ):
-                        return True
+        for frame in task.loop(4, raise_if_time_out=False):
+            if frame is None or not self.nav.on_building(frame, self.building) or self._notice_visible(frame):
+                continue
+            if count_idle_slots(task, frame) != free:
+                continue
+            current = next((e for e in visible_eggs(frame) if e.x == egg.x and abs(e.y - egg.y) < 4), None)
+            if current is None or current.special != egg.special:
+                continue
+            if current.busy or (current.special and not self.include_special):
+                return False
+            if not current.selected:
+                task.click(current.x / 1920, current.y / 1080, after_sleep=0.35)
+            elif not has_card_cost(frame):
+                return False
+            elif self._ready(frame, egg):
+                return True
             task.sleep(0.12)
         raise WaitFailedException(task.tr("未能确认选中的奇波蛋可以孵化。"))
 

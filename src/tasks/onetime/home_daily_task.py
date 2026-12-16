@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from ok import TaskDisabledException
+from ok import TaskDisabledException, WaitFailedException
 
 from src.core.base_game_task import BaseGameTask
 from src.data.feature_list import FeatureList
 from src.data.page import page_home, page_main
 from src.home.harvest import claim_home
 from src.icons import Icons
+from src.image.seed_shop import storage_state
 from src.tasks.daily.daily_feature import DailyFeature
 from src.tasks.onetime.home_hatch_task import HomeHatchTask
 from src.tasks.onetime.home_incubate_task import HomeIncubateTask
@@ -59,24 +60,33 @@ class HomeDailyTask(BaseGameTask):
         if not self.ui_ensure(page_home):
             raise TaskDisabledException()
 
-        def click_if_visible(feature):
-            if button := self.find_one(feature):
-                self.click_box(button, after_sleep=1)
-
-        self.wait_feature(
-            FeatureList.home_seed_manage,
-            pre_action=lambda: click_if_visible(FeatureList.home_farm_hut),
-            time_out=10,
-            raise_if_not_found=True,
-        )
-        self.wait_feature(
-            FeatureList.home_seed_storage,
-            pre_action=lambda: click_if_visible(FeatureList.home_seed_manage),
-            time_out=10,
-            raise_if_not_found=True,
-        )
-        self.sleep(1)
-        self.click(0.884, 0.896, after_sleep=1)
+        stable_since = None
+        for frame in self.loop(25, raise_if_time_out=WaitFailedException("Could not verify seed storage")):
+            if frame is None or self.is_loading_screen(frame):
+                stable_since = None
+                continue
+            if self.find_one(FeatureList.home_seed_storage, frame=frame):
+                enabled, full, reserve = storage_state(frame)
+                # 满仓仍可合并同种堆叠。只有确实占满十二格或没有背包种子，
+                # 才允许在稳定后结束，绝不以连续丢失输入作为成功证据。
+                if full or not reserve:
+                    now = self.active_time()
+                    if stable_since is None:
+                        stable_since = now
+                    elif now - stable_since >= (3 if enabled else 1):
+                        return
+                else:
+                    stable_since = None
+                if enabled:
+                    self.click(0.884, 0.896, after_sleep=0.6)
+                else:
+                    self.sleep(0.1)
+                continue
+            stable_since = None
+            if button := self.find_one(FeatureList.home_seed_manage, frame=frame) or self.find_one(
+                FeatureList.home_farm_hut, frame=frame
+            ):
+                self.click_box(button, after_sleep=0.6)
 
     def run_home_daily(self):
         """家园每日完整流程，独立运行与被日常执行共用。"""

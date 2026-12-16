@@ -2,12 +2,9 @@
 
 import time
 from contextlib import contextmanager
-from copy import deepcopy
-from hashlib import sha256
 
 from src.account.context import AccountScope
 from src.account.override_mixin import AccountOverrideMixin
-from src.super_queue.model import digest
 from src.super_queue.scheduler import Defer, Done, Yield
 
 
@@ -16,7 +13,7 @@ class ReviewRequired(RuntimeError):
 
 
 class InvalidMember(ValueError):
-    """A missing or changed target requires manual intervention."""
+    """An unavailable target or invalid setting should skip retries."""
 
 
 def registered(executor):
@@ -25,17 +22,6 @@ def registered(executor):
         for t in executor.onetime_tasks
         if getattr(t, "visible", True) and getattr(t, "owns_game", False) is not True
     }
-
-
-def folder_revision(folder):
-    # Include local helpers and actual recordings. Exclude caches and generated reports.
-    hasher = sha256()
-    for path in sorted(folder.rglob("*")):
-        if path.suffix not in (".json", ".py", ".jsonl") or not path.is_file():
-            continue
-        hasher.update(path.relative_to(folder).as_posix().encode())
-        hasher.update(sha256(path.read_bytes()).digest())
-    return hasher.hexdigest()
 
 
 def task_settings(task, options, account):
@@ -82,7 +68,7 @@ class MemberSession:
         self.run = run
         self.member = queue.members[run.member_id]
         self.entry = run.entry
-        self.checkpoint = deepcopy(run.checkpoint)
+        self.checkpoint = run.checkpoint
         self.result = None
         self.retry_allowed = True
         self.last = host.active_time()
@@ -103,18 +89,6 @@ class MemberSession:
         self.elapsed()
         self.run.idle = 0
 
-    def verify(self, fingerprint):
-        if self.run.fingerprint and self.run.fingerprint != fingerprint:
-            raise InvalidMember(self.host.tr("目标或参数已变化，请核对检查点。"))
-        if not self.run.fingerprint:
-            self.run.fingerprint = fingerprint
-            self.host.persist()
-
-    def before_action(self):
-        if not self.run.unsafe:
-            self.run.unsafe = True
-            self.host.persist()
-
     def should_yield(self, *, allow_preemption=True):
         self.host.executor.check_enabled()
         if self.host.skip_id == self.run.id:
@@ -127,11 +101,8 @@ class MemberSession:
     def boundary(self, checkpoint, *, final=False, allow_preemption=True):
         """True tells the caller to return now. It must not enter another game step."""
         self.progress()
-        self.run.checkpoint = deepcopy(checkpoint)
-        self.run.unsafe = False
-        self.host.persist()
         if not final and self.should_yield(allow_preemption=allow_preemption):
-            self.result = Yield(self.run.checkpoint)
+            self.result = Yield(checkpoint)
             return True
         return False
 
@@ -141,13 +112,6 @@ class MemberSession:
             raise InvalidMember(self.member.target)
         plan = self.queue.state.plan
         scope, config = task_settings(task, self.member.options, plan.account)
-        multi = config.get("多账户模式", False)
-        if not multi and scope.account_id != plan.account:
-            raise ReviewRequired(self.host.tr("请核对账号与家园终端的归属。"))
-        self.verify(digest([self.member.target, config]))
-        if multi:
-            # Even a partial failure may leave a different account logged in.
-            self.queue.state.intent = "review"
         binding = (
             task.use_account(scope, config=config)
             if isinstance(task, AccountOverrideMixin)
@@ -171,9 +135,8 @@ class MemberSession:
         ):
             if getattr(task, "should_ensure_main_on_start", lambda: False)():
                 task.ensure_main(time_out=task.start_ensure_main_timeout)
-            # No generic replay of purchases, submissions or arbitrary third-party code.
-            if getattr(task, "queue_replay_safe", False) is not True:
-                self.before_action()
+            # Only opt-in tasks can repeat a failed run() without duplicating side effects.
+            self.retry_allowed = getattr(task, "queue_replay_safe", False) is True
             with (
                 _temporary(self.host, needs_frame=getattr(task, "needs_frame", True)),
                 self.host.use_sleep_check(task.sleep_check, task.sleep_check_interval),

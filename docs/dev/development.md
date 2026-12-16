@@ -17,10 +17,10 @@ Python 模块文件统一用 `snake_case.py`，`tests/` 中的测试文件用 `t
 | `src/config.py` | 在框架初始化前安装窗口捕获和时间戳补丁，配置窗口、OCR、模板匹配、任务与 Tab |
 | `cloud/browser.py` | 云游戏专用浏览器会话，默认使用 Edge，支持指定 Chromium 内核浏览器。复用框架 WebRTC 取帧，在浏览器事件循环内启动和关闭项目的 Playwright 驱动 |
 | `src/core/base_game_task.py` | **任务基类**：暂停感知计时、临时睡眠检查、配置迁移、异常处理、配置分组 |
-| `src/core/base_mixin/runtime_mixin.py` | 通用能力库：分辨率映射、点击验证、YOLO 检测、画面稳定判定、键鼠 |
+| `src/core/base_mixin/runtime_mixin.py` | 通用能力库，负责分辨率映射、单帧识别、识别器绑定和键鼠输入 |
 | `src/core/base_mixin/map_mixin.py` | 区域地图与世界地图导航、玩家定位、传送和到达验证 |
-| `src/core/base_mixin/framework_override_mixin.py` | 用"同名覆写 + `super()`"扩展框架方法（不复制框架代码） |
-| `src/core/detector/` | **识别层**：把四类识别源（模板 / YOLO / OCR / 按钮）归一成统一判据 `Hit` / `Detector`，供 Action 生命周期编排使用 |
+| `src/core/base_mixin/framework_override_mixin.py` | 用同名覆写扩展框架方法，复用 `super()` 做模板和坐标分派。键鼠输入透传设备拒绝信号，保留校验、调试框和场景缓存重置 |
+| `src/core/detector/` | **识别层**：把四类识别源（模板 / YOLO / OCR / 按钮）归一成统一判据 `Hit` / `Detector`，供截图状态循环逐帧调用 |
 | `src/core/config_migration.py` | 配置键迁移工具（改键名时使用，防丢用户配置） |
 | `src/core/game_window.py` | 定位游戏窗口，手动截图前后核对捕获目标，仅在子会话内处理截图焦点 |
 | `src/core/gathering.py` | 自动收集和路线收集共用的 F 提示定位、选中行图标与名称检查 |
@@ -40,13 +40,13 @@ Python 模块文件统一用 `snake_case.py`，`tests/` 中的测试文件用 `t
 | `src/tasks/onetime/` | 一次性任务 |
 | `src/home/` | [家园操作与调度](home_refactor.md)。收菜、孵化、背包、建筑导航、生产面板、库存快照、物品规划、批次调度、装备锻造和共用 OCR。每次运行由宿主任务提供取帧、输入和活跃时间 |
 | `src/home/orders/` | 订单看板识别、需求读取和交单确认 |
-| `src/super_queue/` | [超级队列](super_queue.md)的方案、日历、调度状态和持久化。游戏调用与任务配置隔离放在 `src/tasks/` |
+| `src/super_queue/` | [超级队列](super_queue.md)的方案、日历、定时与冷却记录和本次运行的调度状态。游戏调用与任务配置隔离放在 `src/tasks/` |
 | `src/route/` | 路线与运行方案存储、分段录制、导航回放、每条路线的配置加载与调度器（刷闪、收集） |
 | `src/patrol/` | 巡游计划存储、飞行调度、发现定位、进度快照和报告。复用路线的定位、转向、停稳和按键释放 |
 | `src/tasks/trigger/` | 触发式任务 |
 | `src/tasks/test/` | 调试/测试任务 |
 | `src/tasks/daily/` | 多步骤任务的编排（四态统计、失败标记、分账号轮次、汇总报告） |
-| `src/tasks/account_session.py` | 协调独立任务和超级队列的运行锁、切号前的待办检查、家园终端归属与切号后核对 |
+| `src/tasks/account_session.py` | 解析家园终端账号归属，切号前检查家园请求并标记库存过期 |
 | `src/gui/` | 按键映射设置、账号配置、角色管理、战斗方案、家园终端、路线管理和创意工坊页。工坊的网络请求、打包和安装由后台线程处理，界面线程更新控件 |
 | `src/workshop/` | [创意工坊](../workshop.md)的包校验、地图预览、HTTP 客户端与发布签名验证、安装事务、回退、撤销检查和运行时快照 |
 | `src/patches/` | 启动补丁。**是对框架内部实现的猴子补丁，升级 ok-script 前必须逐个复核** |
@@ -114,7 +114,7 @@ Python 模块文件统一用 `snake_case.py`，`tests/` 中的测试文件用 `t
 
 首次进入主界面时，导航等待主界面连续可见 1.5 秒，避免在每日登录弹窗出现前提前操作。
 两次取帧间隔达到 1.5 秒时重新计时，防止漏掉两帧之间的弹窗。
-小月卡通过卡框顶部的宝石识别。识别后点击底部一次，等待“获得”弹窗出现再关闭。
+小月卡通过卡框顶部的宝石识别。每帧先看“获得”弹窗，弹窗仍在就重试关闭。仅当小月卡仍可见时才补点卡框底部。
 动画自行结束时，导航也能直接识别“获得”弹窗。等待期间沿用导航的总超时。
 
 `src/patches/task_login_patch.py` 在执行器运行一次性任务前重置登录状态，并按任务的
@@ -161,7 +161,9 @@ view = self.open_region_map(101000)  # 保持弗利斯城邦的区域地图打�
 `src.data.game_map.map_catalog()[area_id].waypoints` 枚举。进入家园经主界面 H 和确认框，家园内的四个目的地通过实体路牌交互。
 普通跨图传送经 M、右下角世界地图、区域入口、目标详情卡与传送按钮。脚本会在加载后重新测量玩家位置，核对目标场景和出生点。
 
-点击传送后，脚本在 65 秒的活跃时间内等待主界面连续可见 1 秒。
+传送循环在 65 秒活跃时间内逐帧核对目标。
+只有同一目的地和可用传送按钮或路牌仍可见时才重试，
+加载后停止补发，直至主界面连续可见 1 秒。
 期间取帧超时会重置连续计时，路线仍检查每张有效画面中的闪光标记。移动时取帧失败仍会中止导航。
 从地图返回时通常等待 9 秒。若识别到加载页，脚本会继续等待传送完成，期间不按 Esc。
 等待到达超时抛出 `MapArrivalTimeout`。
@@ -323,7 +325,7 @@ uv run --locked python -m unittest discover -s tests -p "test_home*.py"
 家园的 `Page` 导航只保留家园主页和订单。
 领取已孵化的奇波、自动孵蛋、家园订单、家园终端和装备制作
 都通过 `BuildingNavigator` 进入建筑管理。
-从家园主页点击管理按钮，已在列表时直接扫描，停在生产详情时按一次返回。
+已在列表时直接扫描。仍在家园主页就重试管理入口，仍在生产详情就重试返回。
 详情面板尚未完全消失时，列表页签可能已经出现。等卡片间的纸面露出后再识别和点击。
 列表按列定位，根据可见区域核对局部明暗和颜色，避免奇波和收获图标主导结果。
 普通生产、装备制作和采集的详情页分别有自己的建筑位置。
@@ -483,7 +485,7 @@ META = {"name": "悬停巡游", "scheduler": Survey}
 | --- | --- |
 | `META["scheduler"]` | 类或工厂，接收 `(task, plan)`，每次返回新的 `PatrolScheduler` 子类实例 |
 | `self.task`、`self.plan` | 游戏任务和本次计划。任务提供取帧、输入、OCR、暂停感知的 `loop`。计划包含 `area`、`origin`、`points`、`options` 和包目录 `directory` |
-| `on_frame(frame)` | 每次定位成功且允许操作时调用。默认轮换 1、2、3，间隔由 `switch_interval` 控制。已有的 `plan.options["switch_interval"]` 优先。接近停靠点和升降时延后切人，避免切换动画干扰松键。覆盖可替换动作，调用 `super()` 可保留切人。移动中应快速返回 |
+| `on_frame(frame)` | 每次定位成功且允许操作时调用。默认按队伍槽位轮换，重试时从头像栏确认已切人再推进。间隔由 `switch_interval` 控制。已有的 `plan.options["switch_interval"]` 优先。接近停靠点和升降时延后切人，避免切换动画干扰松键。覆盖可替换动作，调用 `super()` 可保留切人。移动中应快速返回 |
 | `on_point(index, point)` | 到点、停稳、升降后调用。索引从 0 开始。可调用 `wait(seconds)` 悬停并继续定位、识别和执行帧动作 |
 | `approach(point)` | 可单独替换水平导航。返回前确认已停稳。使用 `self.locator.locate(frame)` 会同步更新位置、发现和帧动作，`go_to_point` 继续处理升降、到点回调和进度 |
 | `detect(frame)`、`mark(xz, source)` | 前者产出坐标和来源，默认每 0.18 秒检查一次。可用 `yield from super().detect(frame)` 保留内置检测。后者主动登记发现并去重。`minimap` 表示估计目标，`sighting` 表示观察位置 |
@@ -495,24 +497,18 @@ META = {"name": "悬停巡游", "scheduler": Survey}
 默认 `arrival_radius = 6.0` 米，同时用于水平减速和停稳后的到点复核。可在调度器子类中调整为正数。
 水平接近最多尝试三次，每次松键后重新定位。
 遇到 `RoutePathBlocked` 时，每个点最多额外爬升一次，约 8 米。
-水平导航异常退出、近距离调整或原地续跑时，通过连续的小地图定位判断是否仍在滑行。
+水平导航异常退出或近距离调整时，通过连续的小地图定位判断是否仍在滑行。
 确认滑行且能读出镜头方向时，短按反向键制动，再复核是否停稳。任务取消时只释放按键。
 升降和 `on_point` 在水平接近成功后各执行一次。升降中首次失去定位时松键，
 确认停稳且偏移不超过 3.2 米后，仅补剩余升降时间。
 传送落点仍需在 3 米内，主界面等待超时
 （`MapArrivalTimeout`）或区域地图定位失败时可用小地图复核。临时传送错误最多重试一次。
 
-默认 `run()` 逐点保存进度，只有完成当前子路线后才允许高优先级成员插队。
-正常让位后从下一条子路线开始，异常中断时可从最后完成的点恢复。
-`SuperQueueTask` 按成员 ID 和目录内容摘要核对持久化进度。
-管理页单次试跑仅保留当前会话的中断进度。
-每次仍通过 `local_package` 加载并验证当前作品。已完成的子路线直接跳过。水平飞行中断时，
-原地续跑需要识别到飞行高度控件，区域地图和停稳后的小地图位置也要分别通过检查。
-距中断位置 8 米内可继续。若沿未完成的航段向前滑行，允许距中断位置最多 24 米，
-且到中断位置与目标之间线段的距离仍须在 8 米内。
-否则从当前子路线起点沿已完成的路径恢复相对高度，略过这些点的 `on_point`。
-覆盖 `run()` 的策略自行管理执行顺序。续跑报告的 `resumed_from` 记录前一份报告目录名，
-`completed_segments` 累计已完成点，轨迹、发现和耗时按每次运行独立保存。
+默认 `run()` 逐点发布进度。手动跳过可在当前点结束时生效，定时插队只发生在子路线之间。
+同一次运行中，让位时通过 `queue_context` 传递下一条子路线的索引。
+停止或异常退出后重新启动，管理页和超级队列都从第一条子路线起飞。
+每次通过 `local_package` 加载当前作品，覆盖 `run()` 的策略自行管理执行顺序。
+报告中的 `completed_segments` 记录已完成点，轨迹、发现和耗时按每次执行独立保存。
 GUI 读取任务发布的 `Progress` 快照。地图、报告和工坊预览共用世界坐标投影。
 运行结束后可通过 `task.progress.report` 取得报告目录。
 
@@ -523,8 +519,8 @@ GUI 读取任务发布的 `Progress` 快照。地图、报告和工坊预览共�
 每条路线独立配置，两个同为 `shiny` 的目录可以使用完全不同的调度器。
 
 路线按目录名引用。每项启动时重新加载并创建独立调度器。
-默认顺序调度器在子路线结束后保存下一个索引。覆盖 `run()` 的策略需自行声明可恢复的位置。
-管理页试跑只执行当前路线一次。连续执行、插队、恢复、冷却和重试见[超级队列实现说明](super_queue.md)。
+默认顺序调度器在子路线之间让位。覆盖 `run()` 的策略自行决定何时让位。
+管理页试跑只执行当前路线一次。连续执行、插队、冷却和重试见[超级队列实现说明](super_queue.md)。
 
 新方案保存到 `user_data/configs/super_queue_plans.json`。旧路线任务 JSON 和
 `user_data/configs/route_plans.json` 只供用户主动导入草稿。导入不更改 V3 文件和旧配置。
@@ -675,7 +671,8 @@ META = {"name": "到点等待", "scheduler": WaitScheduler}
 两者同时可见即可确认已下坐骑，无需再按 T。仍能读到飞行提示时，以飞行提示为准。
 
 `src/route/shiny_scheduler.py` 中的 `ShinyScheduler` 负责刷闪。
-到点后下坐骑，从当前视角开始，每转约 90° 按一次鼠标中键，原地扫一圈。
+到点后下坐骑，从当前视角开始，每转约 90° 用鼠标中键索敌，原地扫一圈。
+小地图朝向持续不变时补发转向。出现锁定或战斗画面后停止转向和索敌。
 索敌或战后起飞时若主界面角色按钮在亮色背景上漏识别，
 任务会在同一帧核对队伍槽位、小地图玩家箭头和步行时的骑乘提示，再执行索敌或起飞。
 中立奇波身上出现带红晕的白色星标时，立即调用 `combat.combat_once()`。
@@ -692,7 +689,7 @@ META = {"name": "到点等待", "scheduler": WaitScheduler}
 若战斗结束时仍在播放全屏技能演出，任务会在原地继续检查闪光，最多等 6 秒。
 大世界界面恢复后才转镜头、索敌或离开途径点。
 步行途中若锁定镜头使角色持续偏离路线，回放会松开移动键，
-在新帧上再次确认锁定星标后按一次中键解锁，转回路线继续前进。追敌偏离起点后，
+只在新帧上仍见锁定星标时按中键，确认解锁后转回路线继续前进。追敌偏离起点后，
 若下一段起飞前的步行坐标均在起飞点 4 米内且没有跳跃，角色从当前位置起飞，
 再接回录制航线。当前位置距录制起飞点超过 14 米时，坐骑会先后退抬升，
 再原地升高，以越过追敌时落下的岩台。飞行中若朝向正确、短暂抬升仍被岩壁挡住，
@@ -716,6 +713,7 @@ META = {"name": "到点等待", "scheduler": WaitScheduler}
 `meta.py`（或同目录的 `my_scheduler.py`），再把 `META` 的 scheduler 换成它：
 
 ```python
+from src.combat.team_manager import TeamManager
 from src.route.shiny_scheduler import ShinyScheduler
 
 
@@ -724,7 +722,6 @@ class ScanSwitchScheduler(ShinyScheduler):
 
     def __init__(self, task, route):
         super().__init__(task, route)
-        self._slot = 0
         self._next_switch = 0.0
 
     def on_frame(self, frame):
@@ -734,21 +731,22 @@ class ScanSwitchScheduler(ShinyScheduler):
         now = self.task.active_time()
         if now < self._next_switch:
             return
-        self._next_switch = now + self.switch_interval
-        if self.task._riding(frame) is not True:
+        visible, current, count = TeamManager.team_state(frame)
+        if not visible or count < 2 or self.task._riding(frame) is not True:
             return
         # OCR 期间玩家可能切走窗口，发送按键前再次确认。
         if self.task.paused or not self.task._can_drive():
             return
-        self._slot = (self._slot + 1) % 3
-        self.task.send_key(str(self._slot + 1), down_time=0.05)
+        target = (current + 1) % count
+        self.task.send_key(str(target + 1), down_time=0.05)
+        self._next_switch = self.task.active_time() + self.switch_interval
 
 
 META = {"shiny": {"name": "刷闪·扫描切人", "scheduler": ScanSwitchScheduler}}
 ```
 
-示例按 1.5 秒轮换，不判断刹车和到点距离；到点前频繁切人可能丢按键，
-需要时在 `on_frame` 里结合定位结果自行限频。
+示例复用路线循环提供的新帧，每隔至少 1.5 秒根据头像栏里的当前角色决定目标。
+吞按键后当前角色不变，下次仍选同一目标。接近停靠点时可结合定位结果延后切人。
 
 刷闪和巡游通过 `src/image/kibo_hunt.py` 调用同一个闪光图标检测器。
 小地图取 1080p 等效的 256×256 原帧裁区，野外遮住同一裁区后按长边 960 等比检测。
@@ -792,7 +790,8 @@ OpenCV 定位单个清晰图标，在同一位置核对蓝紫主体、粉耳和�
 
 只有本项目功能自行读写的持久化用户数据放入 `./user_data/`。
 角色头像和绑定在 `char/`，超级队列方案在 `configs/super_queue_plans.json`。旧的路线和巡游方案只供手动导入。
-正式运行快照在 `super_queue/runtime.json`，试跑中未核实的操作单独保存在 `super_queue/runtime.trial.json`。
+超级队列的正式运行和试跑各自从头调度。正式运行在 `super_queue/timing.json` 保存定时和冷却记录。
+试跑不读写这些记录。执行进度、重试和让位状态只保存在内存中。
 家园终端账本在 `home/terminal.json`。账号覆盖在
 `configs/account_scoped_overrides.json`，日常任务生成的汇总在 `reports/`。首次访问账号覆盖时，如果新文件尚未建立，
 存储层会迁入原先的 `./configs/account_scoped_overrides.json`。两个文件都存在时优先使用新文件，旧文件保留在原位。
@@ -801,10 +800,11 @@ OpenCV 定位单个清晰图标，在同一位置核对蓝紫主体、粉耳和�
 删减列表不回收 ID。注册和修改覆盖时用进程内锁和 `QLockFile` 保护读取、合并和原子写入。
 换绑终端时同时核对当前账号和已保存规则的归属，多个标识指向同一账号时拒绝合并。
 
-`src/account/` 不依赖任务入口、家园、超级队列或 GUI。日常的 `AccountMixin` 在
-`switching_accounts` 保护下执行各轮，切号前先写入终端待核对标记。默认的 `login_flow`
-调用 `login_account(task, username)`，只有账号列表和选中栏都唯一匹配时才点击登录并返回成功。
-核对失败时停止后续轮次，保留终端待核对标记。
+`src/account/` 不依赖任务入口、家园、超级队列或 GUI。日常的 `AccountMixin` 在多账号登录前调用
+`prepare_account_switch` 检查家园请求并标记库存过期。默认的 `login_flow` 调用
+`login_account(task, username)`，账号列表和选中栏都唯一匹配时才允许点击登录。
+在同一账号的登录页仍可见时重试，看到登录完成标志后才返回成功。核对失败时停止后续轮次。
+多账号日常结束后，宿主结束本次队列。
 
 `AccountScope` 在单账号成员开始或每次登录核对成功后读取一次覆盖表。配置优先级从高到低为
 队列行参数、账号覆盖、任务配置、默认值。多账号轮次从共同的任务配置和行参数出发，
@@ -924,7 +924,7 @@ ok-script 维护安装根目录的 `configs/`（任务参数和界面设置）�
 | 角色方法 | 输入与返回值 |
 |----------|--------------|
 | `skill_ready(key, *, frame=None)` | 查询小写 `r`、`e`、`q`。传入已有帧时只读该帧，新取帧时等待当前角色可操作。 |
-| `cast_skill(key)`、`cast_skill_once(key, *, settle=0.35)` | 两者均使用角色的 `skill_ready` 判定。前者可重试并返回是否确认施放。后者最多发一次键，观察后摇期间的图标，返回 `SkillCastResult.NOT_SENT`、`SENT` 或 `CONFIRMED`。布尔判断和 `.sent` 都表示已发键，末音据此接续普攻，让两层 E 分别施放。 |
+| `cast_skill(key)`、`cast_skill_once(key, *, settle=0.35)` | 两者均使用角色的 `skill_ready` 判定。前者可重试并返回是否确认施放。后者在后端拒绝输入时重新核对并补发，输入送达后观察后摇期间的图标，返回 `SkillCastResult.NOT_SENT`、`SENT` 或 `CONFIRMED`。布尔判断和 `.sent` 都表示已发键，末音据此接续普攻，让两层 E 分别施放。 |
 | `normal_attack(count=1, *, interval=None, down_time=None)` | 默认短按左键 0.045 秒，各段和末段后默认等 0.28 秒。角色可以覆盖 `ATTACK_DOWN_TIME`、`ATTACK_INTERVAL`，单次立即交回控制可传 `interval=0`。 |
 | `hold_attack(duration, *, settle=0)` | 保持左键指定秒数并等待后摇。切人、失去队伍 HUD、破盾抢占或输入设备重连时提前松开，异常也通过原输入设备释放。 |
 | `dodge()`、`jump()`、`block()` | 分别短按左 Shift、空格和鼠标右键。布尔值表示是否向当前出战者发出了输入，格挡是否命中取决于敌人的攻击时机。 |
@@ -1166,7 +1166,7 @@ Good / Normal / Miss / Wrong 全部为 0，总完成度 99.86%；另用 WGC 实�
   已排定的按键在暂停恢复、停用再启用或截图/交互对象更换后取消，避免旧预测继续投放。
   成功放置后，新一块需有消失重现、足够横移或双帧成功判定的证据，
   且释放后至少等待 0.8 秒，
-  避免重复按键。判定轮询已消耗消失画面时，不再要求新块远离旧释放坐标。
+  避免重复按键。同一取帧循环内连续核实结果，成功后允许新块出现在旧释放坐标附近。
   Miss / 判定缺失后的重新接管仍需至少两秒的新轨迹，不能立即再次放置。
 - 游戏提示可按 **F** 或鼠标左键，任务使用默认交互键 **F**。
   不照搬资料包 demo 的空格键、十层目标或 88 px/m；截图包含 `0/20`、`2/20`、
@@ -1253,7 +1253,7 @@ WAIT_TREASURE ──宝箱、钥匙和条带可见──> CALIBRATING_BANDS ─�
 - **校准结果是后续唯一的定位基准**。开锁阶段不再重建坐标，只用缓存 bbox 做
   「钥匙 Y 匹配」和「存在 / 消失判定」。
 - 稳定判定一律用连续状态而非单帧：校准用「连续 N 帧布局一致」，消失与完成确认用
-  `wait_until(..., settle_time=...)`（复用框架，就是「条件持续成立一段时间」）。
+  `self.loop` 持续取帧，并用 `active_time()` 核对持续时长。
 - 点击失败到上限后把该条带移到队尾，避免死磕一条；`active` 清空后还要做
   **完成确认**（`完成确认时长`），期间条带重现就回 `UNLOCKING`。
 - 宝箱 UI 只作为「已退出界面」的**辅助**信号，不能反过来阻塞结束，否则图标常驻时
@@ -1279,8 +1279,8 @@ WAIT_TREASURE ──宝箱、钥匙和条带可见──> CALIBRATING_BANDS ─�
 
 ```python
 box = self.box_of_screen(0.575, 0.61, 0.64, 0.64)
-if result := self.find_button(box):  # 默认 = 深灰底 + 亮色文字
-    self.click(result)  # 结果可直接点击
+# 在截图状态循环中用当前帧检测深灰底、亮色文字的按钮
+result = self.find_button(box, frame=frame)
 
 # 直接传颜色
 self.find_button(box, text_hsv=((0, 0, 170), (180, 100, 255)))
@@ -1305,7 +1305,6 @@ self.find_button(box, thresholds=SKIP_BUTTON)
 |------|------|------|
 | `find_button(box, frame=None, thresholds=None, text_hsv=None, backdrop_hsv=None)` | `Box \| None` | 命中返回可直接 `click()` 的 Box |
 | `find_buttons(boxes, ...)` | `Box \| None` | 多个候选 Box，返回首个命中 |
-| `wait_button(box, time_out=5, ...)` | `Box \| None` | 以视觉状态等待，不用固定延时 |
 | `analyze_button(box, ...)` | `ButtonDetection` | 含中间指标与未命中原因，用于校准阈值 |
 | `button_detector(thresholds=None)` | `ButtonDetector` | 缓存的检测器实例 |
 
@@ -1324,56 +1323,7 @@ self.find_button(box, thresholds=SKIP_BUTTON)
 - 所有阈值集中在 `ButtonThresholds`，用 `with_(...)` 生成改过的副本，不修改默认值。
 - 传入的 Box 要**贴合按钮**；Box 远大于按钮时文本带相对过薄，会被形状判定拒绝。
 
-**以视觉状态等待**用 `wait_button(box, time_out=5, ...)`，不要用固定延时。
-若还需要「等到 → 点击 → 验证结果」的完整流程，见下一节的 `wait_action_result`。
-
-## Action 生命周期：等条件 → 动作 → 验证
-
-游戏里大量操作是同一个形状：**看到某个东西 → 动它 → 确认预期结果出现了**。
-这类「识别 + 动作 + 再识别」的流程收敛成两个 API：
-
-- **识别层** `src/core/detector/` —— 把模板 / YOLO / OCR / 按钮四类识别源归一成统一判据
-  `Detector.detect(frame) -> Hit | None`；
-- **编排层** `RuntimeMixin.wait_action_result` / `wait_expectation` —— 负责「何时执行动作、何时判定成功」。
-
-两层正交：识别层只管「这一帧有没有」，编排层只管「什么时候做、做几次」。
-
-```python
-from src.core.detector import TemplateDetector
-from src.data.feature_list import FeatureList
-
-# A≠C：看到宝箱图标 → 点击 → 等解锁界面出现
-self.wait_action_result(
-    condition=TemplateDetector(FeatureList.treasure_icon),  # A 前置条件
-    action=lambda hit: self.click(hit.box),  # 主 Action
-    expect=TemplateDetector(FeatureList.unlock_ui),  # C 预期结果
-    time_out=5,
-    expect_time_out=1.5,
-    max_attempts=2,
-)
-```
-
-| 阶段 | 触发条件 | 行为 |
-|------|------|------|
-| ① 等条件 | `condition` 不为 `None` 时 | `condition` 在 `time_out` 内命中才继续；为 `None` 时跳过等待直接进入阶段 ②；未命中 → 返回 `False`（`raise_if_not_found=True` 则抛 `WaitFailedException`） |
-| ② 动作 + 验证 | 条件命中或 `condition` 为 `None` | `action(hit)` → `expect` 验证；未通过则重试，最多 `max_attempts` 次 |
-| ③ 持续阶段 | 仅当给了 `while_condition` **且** `repeat_action` | `while_condition` 持续命中就重复 `repeat_action`；**未命中立即停止**；每轮后继续检查 `expect`，命中即返回 `True` |
-
-只等一个结果（只用到 C）则走 `wait_expectation`：
-
-```python
-hit = self.wait_expectation(TemplateDetector(FeatureList.main_ui), time_out=2.0)
-```
-
-三条最容易踩的契约：
-
-- **`expect=None` 表示「动作成功即返回」** —— 调用方声明该动作没有可验证的结果。
-- **`settle_time` 默认 0（命中一次即可）**；非 0 的语义是「**每次判定**都要求连续成立够时长」，
-  而不是「总共等这么久」—— 会显著增加耗时，只在「等 UI 稳定下来再确认」时开启。
-- **条件命中与动作之间会重取一帧**，防止会动的目标在 `settle_time` 期间位移。
-
-> 📖 **完整参考见 [`action_lifecycle.md`](action_lifecycle.md)** —— 含全部识别器参数（`pick` 策略、
-> `mask_function`、`use_find_one` 等）、组合器语义、典型用法配方与真实落地样例。
+按钮判据只负责读取当前帧。检测到按钮后，在截图循环中持续检查目标状态和按钮是否仍可操作。
 
 ## 循环与重试规范（`self.loop`）
 
@@ -1395,42 +1345,29 @@ hit = self.wait_expectation(TemplateDetector(FeatureList.main_ui), time_out=2.0)
       可在循环后执行兜底逻辑或抛出业务异常（如 `WaitFailedException`）。
     - `raise_if_time_out=ExceptionInstance` 或 `ExceptionClass`：超时直接抛出指定的自定义异常。
 
-### 标准用法模式
+### 输入重试
 
-- **模式 A（最常用）：默认取帧，找到目标即 break，超时自动抛 TimeoutError**
+所有输入都可能丢失。鼠标、键盘、组合键、文本、滚轮、拖拽和移动都必须依据新帧核验效果。
+先判定目标，再核对当前页面是否允许补发。提交类操作出现任一生效迹象时立即停止重发。
+任务层会保留底层明确拒绝的返回值。拒绝按下修饰键时中断组合输入。发送未被拒绝仍需核对新帧。
+取消时必须能直接清理按键，释放被明确拒绝时只在原设备上补发，避免重复释放共享映射。
+详细规则和识别器参数见[截图状态循环](screen_loops.md)。
 
-    ```python
+```python
+def open_panel(self):
+    next_input = 0.0
     for frame in self.loop(time_out=10):
-        if target := self.find_one(FeatureList.some_btn, frame=frame):
-            self.click(target)
-            break
-    ```
-
-- **模式 B：超时后执行特定兜底或抛业务异常（WaitFailedException）**
-
-    ```python
-    for frame in self.loop(time_out=10, raise_if_time_out=False):
-        if self._check_success(frame):
+        if frame is None or self.is_loading_screen(frame):
+            continue
+        if self._panel_ready(frame):
             return
-    raise WaitFailedException("操作超时")
-    ```
-
-- **模式 C：不需要自动取帧的时间控制循环**
-
-    ```python
-    for _ in self.loop(time_out=10, yield_frame=False, raise_if_time_out=False):
-        if self.try_step():
-            return
-    ```
-
-- **模式 D：直接指定超时抛出的异常类型或实例**
-
-    ```python
-    for frame in self.loop(time_out=5, raise_if_time_out=WaitFailedException("未找到确认按钮")):
-        if confirm := self.find_confirm(frame=frame):
-            self.click(confirm)
-            break
-    ```
+        if self.active_time() < next_input or not self._on_source_page(frame):
+            continue
+        if button := self.find_one(FeatureList.some_btn, frame=frame):
+            self.click(button)
+            next_input = self.active_time() + 0.4
+    # 仍未见目标时由 self.loop 抛出 TimeoutError
+```
 
 ## 辅助星结：可射击光圈检测与辅助任务
 

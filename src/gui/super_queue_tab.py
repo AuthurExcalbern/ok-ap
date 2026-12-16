@@ -45,8 +45,7 @@ from src.patrol.store import patrol_store
 from src.route.registry import route_labels
 from src.route.store import RouteStore, route_store
 from src.super_queue.model import PRODUCTION, Member, Plan, Schedule, new_id
-from src.super_queue.scheduler import Scheduler, State
-from src.super_queue.store import RuntimeStore, legacy_plans, load_plan, save_plan
+from src.super_queue.store import TimingStore, legacy_plans, load_plan, save_plan
 from src.tasks.account_session import resolve_ledger_accounts
 from src.tasks.onetime.super_queue_task import SuperQueueTask
 from src.tasks.queue_members import registered, task_options
@@ -257,7 +256,7 @@ class MemberDialog(Dialog):
         elif kind == "task":
             task = registered(self.page.executor)[key]
             self.options.setPlaceholderText(json.dumps(task.default_config, ensure_ascii=False, default=str))
-            self.hint.setText(self.tr("只写需要覆盖的参数。支持检查点的任务可在安全位置让位。"))
+            self.hint.setText(self.tr("只写需要覆盖的参数。"))
             self.hint.setToolTip(self.options.placeholderText())
 
     def _clear_error(self):
@@ -323,14 +322,12 @@ class SuperQueueTab(CustomTab):
     icon = Icon.SYNC
     add_after_default_tabs = False
 
-    def __init__(self, runtime=None, plans=QUEUE_PLANS_FILE):
+    def __init__(self, plans=QUEUE_PLANS_FILE):
         super().__init__()
         self.plan = Plan()
         self.plans = plans
-        self.runtime = runtime or RuntimeStore()
         self.host = None
         self.preview = None
-        self._last = None
         self._launching = False
         self._names = {}
         self.kinds = {
@@ -356,13 +353,11 @@ class SuperQueueTab(CustomTab):
             "waiting": self.tr("等待唤醒"),
             "yielded": self.tr("已让位"),
             "retry": self.tr("等待重试"),
-            "review": self.tr("待核对"),
             "cooldown": self.tr("冷却中"),
             "failed": self.tr("失败"),
             "skipped": self.tr("已跳过"),
             "overlap": self.tr("已合并"),
             "late": self.tr("已过期"),
-            "ready": self.tr("就绪"),
             "pending": self.tr("已有待办"),
             "done": self.tr("已完成"),
             "materials": self.tr("原料不足，已保留请求。"),
@@ -381,7 +376,6 @@ class SuperQueueTab(CustomTab):
         self.addLayout(bar)
         self.start = self._button(bar, self.tr("启动"), self._start, "primary")
         self.trial = self._button(bar, self.tr("试跑一轮"), lambda: self._start(trial=True))
-        self.resume = self._button(bar, self.tr("恢复上次运行"), self._resume)
         bar.addStretch()
         self.pause = self._button(bar, self.tr("暂停"), self._pause)
         self.skip = self._button(bar, self.tr("跳过当前"), self._skip)
@@ -392,7 +386,7 @@ class SuperQueueTab(CustomTab):
         for key, label in (
             ("loop", self.tr("循环队列")),
             ("timed", self.tr("定时队列")),
-            ("active", self.tr("运行与恢复")),
+            ("active", self.tr("运行状态")),
             ("events", self.tr("最近记录")),
         ):
             self.tabs.add_tab(key, label)
@@ -417,8 +411,6 @@ class SuperQueueTab(CustomTab):
         self.up = self._button(row, self.tr("上移"), lambda: self._move(-1))
         self.down = self._button(row, self.tr("下移"), lambda: self._move(1))
         self.remove = self._button(row, self.tr("删除"), lambda: self._move("delete"))
-        self.repair = self._button(row, self.tr("解除隔离"), lambda: self._resolve(False))
-        self.discard = self._button(row, self.tr("结束该次执行"), lambda: self._resolve(True), "danger")
         row.addStretch()
         self.details = Label("", "secondary", word_wrap=True)
         self.message = Label("", "secondary", word_wrap=True)
@@ -434,8 +426,6 @@ class SuperQueueTab(CustomTab):
         self.timer.timeout.connect(self._tick)
         self._render()
         self._tick()
-        if runtime is None:
-            QTimer.singleShot(1500, self._startup)
 
     def _button(self, row, text, fn, variant=None):
         button = Button(text, variant=variant) if variant else Button(text)
@@ -503,7 +493,7 @@ class SuperQueueTab(CustomTab):
         dialog = Dialog(
             self,
             self.tr("队列设置"),
-            self.tr("运行中编辑的方案下次生效。请确认设备与账号一致，切换账号后需要重新核对。"),
+            self.tr("重新启动会保留定时记录和冷却时间。运行中编辑的方案下次启动时生效。"),
             ok_text=self.tr("确认"),
             cancel_text=self.tr("取消"),
             width=580,
@@ -522,7 +512,6 @@ class SuperQueueTab(CustomTab):
         local.toggled.connect(offset.setDisabled)
         limit = _number(plan.failure_limit, 1)
         delay = _number(plan.isolate_seconds, 1)
-        auto = _check(self.tr("仅在固定账号和设备上异常退出后自动续跑"), plan.auto_resume)
         form.addRow(production)
         form.addRow(self.tr("等待超过此秒数就挂起"), threshold)
         form.addRow(self.tr("账号标识"), account)
@@ -531,11 +520,8 @@ class SuperQueueTab(CustomTab):
         form.addRow(self.tr("UTC 偏移（分钟）"), offset)
         form.addRow(self.tr("连续失败次数"), limit)
         form.addRow(self.tr("隔离时长（秒）"), delay)
-        form.addRow(auto)
         try:
             if dialog.exec():
-                if auto.isChecked() and not account.text().strip():
-                    raise ValueError(self.tr("自动续跑需要填写固定账号标识。"))
                 updated = replace(
                     plan,
                     production=production.isChecked(),
@@ -544,7 +530,6 @@ class SuperQueueTab(CustomTab):
                     offset=None if local.isChecked() else offset.value(),
                     failure_limit=limit.value(),
                     isolate_seconds=delay.value(),
-                    auto_resume=auto.isChecked(),
                 )
                 if rebind.isChecked() and not self._rebind(updated.account):
                     return
@@ -574,7 +559,7 @@ class SuperQueueTab(CustomTab):
         account = account_key(account)
         ledger = terminal_store.read()
         old = ledger.account
-        if old == account and not ledger.account_review:
+        if old == account:
             return True
         dialog = Dialog(
             self,
@@ -591,24 +576,15 @@ class SuperQueueTab(CustomTab):
                 return False
         finally:
             dialog.deleteLater()
-        self._require_idle()
-        with self.runtime.claim():
-            state = self.runtime.latest()
-            if state and state.runs:
-                raise ValueError(self.tr("请先恢复或结束上次运行的待办。"))
-            with terminal_store.edit(allow_review=True) as current:
-                if current != ledger:
-                    raise ValueError(self.tr("运行记录已变化，请重新核对。"))
-                try:
-                    resolve_ledger_accounts(current)
-                except ValueError as exc:
-                    raise ValueError(self.tr("请核对账号与家园终端的归属。")) from exc
-                try:
-                    current.rebind(account)
-                except ValueError as exc:
-                    raise ValueError(self.tr("请先完成或取消家园待办再重新绑定。")) from exc
-                # Do not automatically resume an interrupted queue on the new account.
-                self.runtime.hold.touch()
+        with terminal_store.edit() as current:
+            try:
+                resolve_ledger_accounts(current)
+            except ValueError as exc:
+                raise ValueError(self.tr("请核对账号与家园终端的归属。")) from exc
+            try:
+                current.rebind(account)
+            except ValueError as exc:
+                raise ValueError(self.tr("请先完成或取消家园待办再重新绑定。")) from exc
         return True
 
     def _key(self):
@@ -675,13 +651,18 @@ class SuperQueueTab(CustomTab):
         editing = page in ("loop", "timed")
         for button in (self.add, self.change, self.copy, self.remove, self.up, self.down):
             button.setVisible(editing)
-        self.repair.setVisible(page == "active")
-        self.discard.setVisible(page == "active")
         self.tabs.set_count("loop", sum(m.schedule is None for m in self.plan.members) or None)
         self.tabs.set_count("timed", sum(m.schedule is not None for m in self.plan.members) or None)
+        active = self._alive()
         state = self.preview
-        plan = self.plan if editing or not state else state.plan
-        history = state.history if state and state.plan.revision == plan.revision else {}
+        if editing:
+            plan = replace(self.plan, account=account_key(self.plan.account))
+            if not active or (state and state.plan != plan):
+                state = None
+            history = state.history if state else TimingStore(plan).load()
+        else:
+            plan = state.plan if state else self.plan
+            history = state.history if state else {}
         members = {m.id: m for m in plan.members}
         if plan.production:
             members[PRODUCTION.id] = PRODUCTION
@@ -702,18 +683,26 @@ class SuperQueueTab(CustomTab):
                 h = history.get(uid)
                 run = state.runs.get(uid) if h and state else None
                 result = run.phase if run else h.result if h else ""
-                if run and run.unsafe and not self._alive():
-                    result = "review"
                 mode = self.modes["loop"]
-                due = h.eligible_at(m) if h and h.eligible_at(m) > now else None
+                eligible = h.eligible_at(m) if h else 0
+                due = eligible if eligible > now else None
                 if s := m.schedule:
                     mode = f"{self.modes[s.mode]} · {s.clock}"
-                    latest, due = s.window(now, plan.offset)
-                    if latest is not None and not s.is_late(now, latest) and (not h or h.last_slot < latest):
+                    latest, due = s.window(max(now, eligible), plan.offset)
+                    if (
+                        latest is not None
+                        and (eligible <= now or latest == eligible)
+                        and not s.is_late(now, latest)
+                        and (not h or h.last_slot < latest)
+                    ):
                         due = latest
                 if run:
                     due = run.due if run.phase in ("retry", "waiting") else None
+                elif not active and not editing:
+                    due = None
                 status = self.states.get(result, "—") if m.enabled else self.tr("已禁用")
+                if m.enabled and not result and h and h.start is not None:
+                    status = self.tr("上次开始 {time}").format(time=_stamp(h.start))
                 rows.append(
                     (
                         uid,
@@ -753,16 +742,12 @@ class SuperQueueTab(CustomTab):
         state = self.preview
         h = state.history.get(key) if state else None
         run = state.runs.get(key) if state else None
-        self.repair.setEnabled(bool(h and (h.isolated or h.failures) and not (run and run.unsafe)))
-        self.discard.setEnabled(bool(run and (run.phase != "running" or not self._alive())))
         parts = []
         if h and self.tabs.current_key() == "active":
             if h.detail:
                 parts.append(h.detail)
             if run:
                 parts.append(self.tr("重试次数") + f" {run.attempts} · {run.active:.0f} s")
-                if run.checkpoint:
-                    parts.append(json.dumps(run.checkpoint, ensure_ascii=False)[:145])
         elif self.tabs.current_key() in ("loop", "timed"):
             m = next((m for m in self.plan.members if m.id == key), None)
             if m:
@@ -771,102 +756,23 @@ class SuperQueueTab(CustomTab):
                 parts.append(f"{self.tr('随队制作')} · {self.plan.threshold} s")
         self.details.setText("   |   ".join(parts))
 
-    def _resolve(self, discard):
-        key = self._key()
-        if not key or not self.preview:
-            return
-        if discard:
-            dlg = Dialog(
-                self,
-                self.tr("结束该次执行"),
-                self.tr("请先核对游戏结果。仅结束这次执行，后续循环仍会再次运行。"),
-                ok_text=self.tr("确认"),
-                cancel_text=self.tr("取消"),
-                danger=True,
-            )
-            try:
-                if not dlg.exec():
-                    return
-            finally:
-                dlg.deleteLater()
-        if self.host and self._alive():
-            self.host.commands.put((key, discard))
-        else:
-            with self.runtime.claim():
-                trial = self.runtime.read(trial=True)
-                state = trial or self.runtime.read()
-                if not state or self.preview != state:
-                    raise ValueError(self.tr("运行记录已变化，请重新核对。"))
-                queue = Scheduler(state)
-                queue.recover(time.time())
-                queue.resolve(key, time.time(), discard=discard)
-                state.intent = "stopped"
-                self.runtime.save(state, trial=trial is not None)
-                self._read()
-
     def _alive(self):
         t = self.host
         return bool(t and not t.single_kind and (start_pending(t) or t.enabled or t.running))
 
-    def _read(self):
-        try:
-            self.preview = self.runtime.latest()
-            if self.preview and self.preview.unconfirmed and not self._alive():
-                self.tabs.set_current("active")
-                self._render(next(k for k, r in self.preview.runs.items() if r.unsafe))
-                self.message.setText(self.tr("操作结果未确认，请先在「运行与恢复」中核对并结束该次执行。"))
-            else:
-                self._render()
-        except (KeyError, TypeError, OSError, ValueError) as exc:
-            self.preview = None
-            self.message.setText(str(exc))
-
-    def _startup(self):
-        if not self.executor or self._alive() or self._launching:
+    def _start(self, *, trial=False):
+        if not self.executor:
             return
-        self._read()
-        s = self.preview
-        if not s or not s.plan.auto_resume or not s.plan.account or s.intent != "running" or not s.device:
-            return
-        try:
-            if self.runtime.hold.exists() or s.unconfirmed:
-                return
-            host = self.get_task(SuperQueueTask)
-            if host and host._device() == s.device and not host.single_kind:
-                self._resume()
-        except (OSError, ValueError, RuntimeError) as exc:
-            self.message.setText(str(exc))
-
-    def _resume(self):
-        if self.preview:
-            self._start(plan=self.preview.plan)
-
-    def _start(self, *, plan=None, trial=False):
-        if not self.executor or self._launching or self._alive():
-            return
-        plan = plan or self.plan
-        plan = replace(plan, account=account_key(plan.account))
-        if trial:
-            plan = replace(
-                plan, production=False, auto_resume=False, members=tuple(m for m in plan.members if not m.schedule)
-            )
-        if not plan.production and not any(m.enabled for m in plan.members):
+        plan = self.plan
+        if (trial or not plan.production) and not any(m.enabled and not (trial and m.schedule) for m in plan.members):
             raise ValueError(self.tr("请先添加并启用成员。"))
         self._require_idle()
-        with self.runtime.claim():
-            old = self.runtime.latest()
-            if old and old.unconfirmed:
-                raise ValueError(self.tr("操作结果未确认，请先在「运行与恢复」中核对并结束该次执行。"))
-            if old and old.runs:
-                old.plan = replace(old.plan, account=account_key(old.plan.account))
-            if not trial and old and old.runs and old.plan.revision != plan.revision:
-                raise ValueError(self.tr("请先恢复或结束上次运行的待办。"))
         t = self.host = self.get_task(SuperQueueTask)
-        t.runtime = self.runtime
         # A pending editor request can be cancelled before its queued Qt notification arrives.
         t.single_kind = ""
         t.single_route_key = None
-        t.snapshot = None
+        self.preview = t.snapshot = None
+        self._render()
         t.pending_plan = plan
         t.trial = trial
         self._launching = True
@@ -907,42 +813,38 @@ class SuperQueueTab(CustomTab):
             t.pending_plan = None
             t.trial = False
             self.message.setText(t.info_get(t.tr("Error")) or self.tr("已停止"))
-            self._read()
-        if active and t and t.snapshot and self._last is not t.snapshot:
-            self._last = t.snapshot
-            self.preview = State.parse(self._last)
+        if t and t.snapshot is not self.preview:
+            self.preview = t.snapshot
             self._render()
         paused = bool(t and self.executor and active and (t.paused or self.executor.paused))
-        review = bool(self.preview and self.preview.unconfirmed and not active)
-        self.start.setEnabled(not active and not review)
-        self.trial.setEnabled(not active and not review)
-        self.resume.setEnabled(not active and not review and bool(self.preview))
+        self.start.setEnabled(not active)
+        self.trial.setEnabled(not active)
         self.stop.setEnabled(active)
         self.pause.setEnabled(bool(t and active and t.running))
         self.pause.setText(self.tr("继续") if paused else self.tr("暂停"))
         s = self.preview
         current = next((k for k, r in s.runs.items() if r.phase == "running"), None) if s else None
         self.skip.setEnabled(bool(active and current))
-        status = self.tr("待核对") if review else self.tr("已停止")
+        status = self.tr("已停止")
         if active and t:
             status = self.tr("排队中") if not t.running else self.tr("已暂停") if paused else self.tr("运行中")
-        if s:
+        if active and t and s:
             m = next((m for m in s.plan.members if m.id == current), PRODUCTION)
             label = self._name(m) if current else "—"
             status += f"   ·   {s.plan.account or self.tr('当前账号')}   ·   {self.tr('轮次')} {s.cycle}   ·   {label}"
-            if active and current and not paused:
+            if current and not paused:
                 now = time.time()
                 priority = 2 if s.runs[current].entry == "wake" else int(bool(m.schedule))
                 if priority < 2 and any(r.phase == "waiting" and r.due <= now for r in s.runs.values()):
                     status += "   ·   " + self.tr("已到期，等待安全位置。")
                 elif s.runs[current].entry != "start":
                     status += "   ·   " + self.states[s.runs[current].entry]
-            if active and t and not current and t.wait_message:
+            if not current and t.wait_message:
                 status += "   ·   " + t.wait_message
             if s.plan.production:
                 status += "   ·   " + self.tr("随队制作")
-            if s.plan.revision != self.plan.revision:
-                status += "   ·   " + self.tr("运行快照与编辑方案不同")
+            if not t.trial and s.plan != self.plan:
+                status += "   ·   " + self.tr("当前方案已修改，下次启动时生效。")
         self.status.setText(status)
         if not active and not self.isVisible():
             self.timer.stop()
@@ -950,8 +852,7 @@ class SuperQueueTab(CustomTab):
     def showEvent(self, event):
         super().showEvent(event)
         self._names = {}
-        if not self._alive():
-            self._read()
+        self._render()
         self._tick()
         self.timer.start()
 

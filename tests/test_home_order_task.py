@@ -4,6 +4,7 @@ from collections import Counter
 from unittest.mock import ANY, Mock, patch
 
 import cv2
+import numpy as np
 
 from src.config import config
 from src.data.home_buildings import HOME_DIR, HomeBuilding
@@ -176,7 +177,7 @@ class BoardAndInventoryTests(unittest.TestCase):
         task = Mock()
         task.loop.return_value = [sliding, sliding, final, final, final]
         task.active_time.side_effect = [0, 0.04, 0.10, 0.20, 0.30]
-        image = HomeInventory(task)._wait(33)
+        image = HomeInventory(task)._tab_frame(33)
         self.assertEqual(cv2.norm(image, final), 0)
         self.assertEqual(task.active_time.call_count, 5)
         task.click.assert_not_called()
@@ -187,7 +188,7 @@ class BoardAndInventoryTests(unittest.TestCase):
         task.loop.return_value = [frame] * 6
         task.active_time.side_effect = [0, 0.3, 0.8, 1, 1.3, 1.5]
         with patch("src.home.inventory.active_tab", side_effect=[31, 31, None, 31, 33, 33]):
-            HomeInventory(task)._wait(33, select=True)
+            HomeInventory(task)._tab_frame(33, select=True)
         self.assertEqual([c.args for c in task.click.call_args_list], [(879 / 1920, 190 / 1080)] * 2)
 
     def test_food_preview_grades_across_gold_and_blue_backgrounds(self):
@@ -277,7 +278,7 @@ class BoardAndInventoryTests(unittest.TestCase):
         for wood, x in [(300000, 879), (300001, 1027)]:
             batch = Batch(350006, 3, ((wood, 1),))
             Workshop._choose_wood(worker, None, batch)
-            worker._select.assert_called_with(x, batch.recipe)
+            worker._select.assert_called_with(x, batch.recipe, BACKPACK_ITEMS[wood].icon)
 
     def test_two_card_ordinary_toggle_and_submission_count(self):
         task = Mock()
@@ -285,7 +286,10 @@ class BoardAndInventoryTests(unittest.TestCase):
         task.next_frame.return_value = frame
         board = OrderBoard(task)
         board._row = Mock(return_value=(frame, board_row(frame)))
-        board._wait_count = Mock(side_effect=[2, 2, 1, 0])
+        board._read_count = Mock(return_value=2)
+        task.loop.return_value = [frame, frame]
+        task.active_time.return_value = 0
+        board._count = Mock(side_effect=[2, 1, 1, 0])
         self.assertEqual(board.scan(), BoardScan([], 0))
         task.click.assert_not_called()
         self.assertEqual(board.scan(ordinary=True), BoardScan([], 2))
@@ -297,7 +301,10 @@ class BoardAndInventoryTests(unittest.TestCase):
         task.next_frame.return_value = frame
         board = OrderBoard(task)
         board._row = Mock(return_value=(frame, board_row(frame)))
-        board._wait_count = Mock(side_effect=[2, HomeReadError("no acknowledgement")])
+        board._read_count = Mock(return_value=2)
+        task.loop.return_value = [frame, frame]
+        task.active_time.return_value = 0
+        board._count = Mock(side_effect=[2, None])
         report = Mock()
         with self.assertRaises(HomeReadError):
             board.scan(ordinary=True, on_submit=report)
@@ -310,13 +317,16 @@ class BoardAndInventoryTests(unittest.TestCase):
         first = fixture_frame("mixed_board.jpg", 618, 79)
         second = fixture_frame("second_row.jpg", 618, 79)
         board._row = Mock(side_effect=[(f, board_row(f)) for f in (first, second)])
-        board._wait_count = Mock(side_effect=[8, 7])
+        board._read_count = Mock(return_value=8)
+        task.loop.return_value = [second, second]
+        task.active_time.return_value = 0
+        board._count = Mock(side_effect=[8, 7])
         task.next_frame.return_value = second
         with patch("src.home.orders.board.recognize", side_effect=[["0/35", "3/21", "4/28"], ["0/73", "3/60"]]) as read:
             scan = board.scan()
         self.assertEqual([o.item for o in scan.orders], [1200007, 1200016, 1200025, 313002, 1200019])
         self.assertEqual(read.call_count, 2)
-        task.scroll_relative.assert_called_once()
+        self.assertEqual(board._row.call_count, 2)
         self.assertEqual(scan.submitted, 1)
 
     def test_delivery_pass_stops_when_the_planned_count_is_reached(self):
@@ -325,7 +335,10 @@ class BoardAndInventoryTests(unittest.TestCase):
         image = fixture_frame("second_row.jpg", 618, 79)
         task.next_frame.return_value = image
         board._row = Mock(return_value=(image, board_row(image)))
-        board._wait_count = Mock(side_effect=[8, 7])
+        board._read_count = Mock(return_value=8)
+        task.loop.return_value = [image, image]
+        task.active_time.return_value = 0
+        board._count = Mock(side_effect=[8, 7])
         confirmed = []
         with patch("src.home.orders.board.recognize", return_value=["280/280"]):
             scan = board.scan(planned=[Order(351000, 280)], on_delivery=confirmed.append)
@@ -345,7 +358,10 @@ class BoardAndInventoryTests(unittest.TestCase):
             task.next_frame.return_value = image
             board = OrderBoard(task)
             board._row = Mock(return_value=(image, board_row(image)))
-            board._wait_count = Mock(return_value=4)
+            board._read_count = Mock(return_value=4)
+            task.loop.return_value = [image]
+            task.active_time.return_value = 0
+            board._count = Mock(return_value=4)
             confirmed = []
             with patch("src.home.orders.board.recognize", return_value=[text]):
                 scan = board.scan(planned=[order], on_delivery=confirmed.append)
@@ -359,12 +375,39 @@ class BoardAndInventoryTests(unittest.TestCase):
         task.next_frame.return_value = image
         board = OrderBoard(task)
         board._row = Mock(return_value=(image, board_row(image)))
-        board._wait_count = Mock(side_effect=[4, HomeReadError("no receipt")])
+        board._read_count = Mock(return_value=4)
+        task.loop.return_value = [image, image]
+        task.active_time.return_value = 0
+        board._count = Mock(side_effect=[4, None])
         confirmed = []
         with patch("src.home.orders.board.recognize", return_value=["280/280"]), self.assertRaises(HomeReadError):
             board.scan(planned=[Order(351000, 280)], on_delivery=confirmed.append)
         task.click.assert_called_once()
         self.assertFalse(confirmed)
+
+    def test_row_retries_wheel_before_returning_a_settled_new_row(self):
+        task = Mock()
+        first = fixture_frame("mixed_board.jpg", 618, 79)
+        second = fixture_frame("second_row.jpg", 618, 79)
+        task.loop.return_value = [first, None, first, first, second, second]
+        _, row = OrderBoard(task)._row(1, 4, board_row(first)[0].y)
+        self.assertEqual(row, board_row(second))
+        self.assertEqual(task.scroll_relative.call_count, 3)
+
+    def test_same_order_retries_until_the_count_drops_but_never_clicks_a_replacement(self):
+        frame = fixture_frame("ready_cards.jpg", 625, 430)
+        card = board_row(frame)[0]
+        changed = frame.copy()
+        x, y = card.x, card.y + 141
+        changed[y - 24 : y + 24, x - 24 : x + 24] = 255 - changed[y - 24 : y + 24, x - 24 : x + 24]
+        for second, expected in [(frame, 3), (changed, 1)]:
+            task = Mock()
+            task.loop.return_value = [frame, second, frame, frame]
+            task.active_time.side_effect = range(10)
+            board = OrderBoard(task)
+            board._count = Mock(side_effect=[2, 2, 2, 1])
+            self.assertEqual(board._submit(card, 2, None), (True, None, []))
+            self.assertEqual(task.click.call_count, expected)
 
     def test_a_stuck_wheel_cannot_duplicate_four_orders(self):
         task = Mock()
@@ -389,11 +432,11 @@ class ScheduleTests(unittest.TestCase):
         task = Mock()
         panel = ProductionPanel(BuildingNavigator(task), HomeBuilding.COOKING_SHOP)
         task.active_time.side_effect = [0, 0.6, 1.5]
-        task.loop.side_effect = [[picker, picker, picker, picker], [picker]]
+        task.loop.side_effect = [[picker, picker, picker, picker, picker]]
         panel.on_recipe = Mock(return_value=True)
         with (
-            patch("src.home.workshop.material_choice_info", side_effect=[None, True, True, True]),
-            patch("src.home.workshop.material_slot_selected", side_effect=[False, False, True]),
+            patch("src.home.production.material_choice_info", side_effect=[None, True, True, True, None]),
+            patch("src.home.production.material_slot_selected", side_effect=[False, False, True]),
         ):
             Workshop(panel)._select(805, ITEM_RECIPES[9004202])
         self.assertEqual([c.args for c in task.click.call_args_list], [(805 / 1920, 420 / 1080)] * 2 + [(0.729, 0.694)])
@@ -403,34 +446,37 @@ class ScheduleTests(unittest.TestCase):
         panel = ProductionPanel(BuildingNavigator(task), HomeBuilding.COOKING_SHOP)
         one = fixture_frame("stew1111.png", 1250, 350)
         three = fixture_frame("food_grade_3.png", 1492, 348)
-        panel.wait_queue = Mock(return_value=(one, 4))
+        panel.read_queue = Mock(return_value=(one, 4))
         panel.open_recipe = Mock(return_value=one)
         panel.refresh_quality = Mock(return_value=one)
         panel.on_recipe = Mock(return_value=True)
         panel.no_upgrade_chance = Mock(return_value=True)
         panel.has_red_ingredient_count = Mock(return_value=False)
-        panel.count_idle_slots = Mock(return_value=4)
+        panel.on_building = Mock(return_value=True)
+        panel.count_idle_slots = Mock(side_effect=[4, 3, 3])
+        panel.slot_quantity = Mock(return_value=1)
+        task.active_time.return_value = 0
         panel._quantity = Mock(return_value=1)
-        task.loop.side_effect = [[one, three, one], [one, one]]
+        task.loop.side_effect = [[one, three, one], [one, one], [one, one]]
         job = Batch(9001401, 1, ((1400501, 2), (1400401, 4), (1400301, 2), (400601, 2)))
         reserve = Mock()
         worker = Workshop(panel)
         with self.assertRaises(HomeReadError):
             worker.enqueue(job, before_start=reserve)
         reserve.assert_not_called()
-        task.click.assert_called_once_with(0.765, 0.762)
+        task.click.assert_not_called()
         task.click.reset_mock()
         running = worker.enqueue(job, before_start=reserve)
         assert running is not None
         self.assertEqual(running.batch, job)
         reserve.assert_called_once_with(1)
-        self.assertEqual([c.args for c in task.click.call_args_list], [(0.765, 0.762), (0.820, 0.839)])
+        self.assertEqual([c.args for c in task.click.call_args_list], [(0.820, 0.839)])
 
     def test_fixed_batch_checks_every_slot_and_zero_chance_even_when_product_matches(self):
         frame = fixture_frame("stew1111.png", 1250, 350)
         changed = fixture_frame("stew5111.png", 1250, 350)
         panel = Mock()
-        panel.wait_queue.return_value = frame, 4
+        panel.read_queue.return_value = frame, 4
         panel.refresh_quality.return_value = frame
         job = Batch(9001401, 1, ((1400501, 2), (1400401, 4), (1400301, 2), (400601, 2)))
         Workshop(panel).enqueue(job)
@@ -444,7 +490,7 @@ class ScheduleTests(unittest.TestCase):
     def test_game_priority_resets_stale_manual_selection_and_accepts_promotion(self):
         frame = fixture_frame("stew5111.png", 1250, 350)
         panel = Mock()
-        panel.wait_queue.return_value = frame, 4
+        panel.read_queue.return_value = frame, 4
         high = next(k for k, v in FOOD_PRIORITIES.items() if v == "high" and 9001401 in output_ids(k))
         job = Batch(high, 1, ((1400505, 2), (1400401, 4), (1400301, 2), (400601, 2)))
         worker = Workshop(panel)
@@ -461,7 +507,7 @@ class ScheduleTests(unittest.TestCase):
 
     def test_full_queue_is_skipped_without_opening_recipes(self):
         panel = Mock()
-        panel.wait_queue.return_value = (None, 0)
+        panel.read_queue.return_value = (None, 0)
         self.assertIsNone(Workshop(panel).enqueue(Batch(351000, 70, ((301000, 3),))))
         panel.open_recipe.assert_not_called()
         panel.start_batch.assert_not_called()
@@ -476,25 +522,27 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(Workshop(panel).remaining(job), 6)
         panel.task.click.assert_not_called()
 
-    def test_order_start_is_never_retried_after_unconfirmed_click(self):
+    def test_order_start_does_not_repeat_during_the_confirmation_interval(self):
         task = Mock()
         task.loop.return_value = range(4)
+        task.active_time.return_value = 0
         job = Batch(351000, 3, ((301000, 3),))
         panel = ProductionPanel(BuildingNavigator(task), HomeBuilding.FURNACE)
-        panel.wait_queue = Mock(side_effect=[(object(), 3), HomeReadError("missing acknowledgement")])
+        panel.read_queue = Mock(side_effect=[(object(), 3), HomeReadError("missing acknowledgement")])
         panel.open_recipe = Mock()
-        panel._wait_quantity_preview = Mock(return_value=(object(), 3))
+        panel._quantity_preview = Mock(return_value=(object(), 3))
+        panel.on_building = Mock(return_value=True)
         panel.count_idle_slots = Mock(return_value=3)
         with self.assertRaises(BatchUnconfirmed):
             Workshop(panel).enqueue(job)
-        self.assertEqual([c.args for c in task.click.call_args_list], [(0.765, 0.762), (0.820, 0.839)])
+        self.assertEqual([c.args for c in task.click.call_args_list], [(0.820, 0.839)])
 
     def test_order_records_actual_batch_and_active_clock_after_slot_confirmation(self):
         task = Mock()
-        task.active_time.return_value = 81.5
+        task.active_time.side_effect = [0, 0, 0.1, 0.2, 81.5]
         task.loop.side_effect = [
             [object(), object()],  # empty slots before selection
-            [object(), object()],  # capped quantity preview
+            [object()] * 3,  # game visibly changes 1 to the capped quantity 3
             [object(), object()],  # new slot appeared
         ]
         panel = ProductionPanel(BuildingNavigator(task), HomeBuilding.FURNACE)
@@ -502,7 +550,7 @@ class ScheduleTests(unittest.TestCase):
         panel.open_recipe = Mock()
         panel.on_recipe = Mock(return_value=True)
         panel.has_red_ingredient_count = Mock(return_value=False)
-        panel._quantity = Mock(return_value=3)
+        panel._quantity = Mock(side_effect=[1, 3, 3])
         panel.count_idle_slots = Mock(side_effect=[3, 3, 3, 2, 2])
         panel.slot_quantity = Mock(return_value=3)
         job = Batch(351000, 5, ((301000, 3),))
@@ -514,13 +562,15 @@ class ScheduleTests(unittest.TestCase):
     def test_order_rechecks_empty_slot_count_before_start(self):
         task = Mock()
         panel = ProductionPanel(BuildingNavigator(task), HomeBuilding.FURNACE)
-        panel.wait_queue = Mock(return_value=(object(), 3))
+        panel.read_queue = Mock(return_value=(object(), 3))
         panel.open_recipe = Mock()
-        panel._wait_quantity_preview = Mock(return_value=(object(), 3))
+        panel._quantity_preview = Mock(return_value=(object(), 3))
+        panel.on_building = Mock(return_value=True)
+        task.loop.return_value = []
         panel.count_idle_slots = Mock(return_value=2)
         with self.assertRaisesRegex(HomeReadError, "queue changed"):
             Workshop(panel).enqueue(Batch(351000, 3, ((301000, 3),)))
-        task.click.assert_called_once_with(0.765, 0.762)
+        task.click.assert_not_called()
 
     def test_no_double_count_on_overlapping_backpack_pages(self):
         f = fixture_frame("inventory.jpg", 167, 160)
@@ -529,7 +579,7 @@ class ScheduleTests(unittest.TestCase):
         task = Mock()
         task.loop.return_value = range(2)
         bag = HomeInventory(task)
-        bag._wait = Mock(return_value=other)
+        bag._tab_frame = Mock(return_value=other)
         stock = Counter()
         with patch("src.home.inventory.recognize", side_effect=[["121969"], []]):
             bag._read_tab(33, f, {300000, 351000}, stock)
@@ -565,9 +615,10 @@ class JapaneseOrderScreenTests(unittest.TestCase):
                 # The first slot stays highlighted even after clicking the second one.
                 with self.assertRaises(HomeReadError):
                     worker._select(1027, recipe)
-                self.task.click.assert_called_once_with(1027 / 1920, 420 / 1080, after_sleep=0.12)
+                self.task.click.assert_called_once_with(1027 / 1920, 420 / 1080, after_sleep=0.35)
+                self.task.loop = Mock(return_value=[frame, np.zeros_like(frame)])
                 worker._select(879, recipe)
-                self.task.click.assert_called_with(0.729, 0.694, after_sleep=0.15)
+                self.task.click.assert_called_with(0.729, 0.694, after_sleep=0.4)
 
     def test_two_material_ordinary_order_is_not_sent_to_text_recognition(self):
         frame = fixture_frame("mixed_board.jpg", 618, 79)

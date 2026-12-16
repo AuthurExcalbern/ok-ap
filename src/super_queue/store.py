@@ -1,18 +1,54 @@
-"""Plan import never executes meta.py and never rewrites the source configuration."""
+"""Queue plans and per-member scheduling times."""
 
 import json
-import os
-from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-
-from PySide6.QtCore import QLockFile
 
 from src.core import queue_plans
-from src.core.user_data import PATROL_PLANS_FILE, QUEUE_PLANS_FILE, QUEUE_RUNTIME_FILE, ROUTE_PLANS_FILE
+from src.core.user_data import PATROL_PLANS_FILE, QUEUE_PLANS_FILE, QUEUE_TIMING_FILE, ROUTE_PLANS_FILE
 from src.super_queue.model import Member, Plan, digest
-from src.super_queue.scheduler import State
+from src.super_queue.scheduler import History
+from src.workshop.store import atomic_write
+
+
+def _timing_key(plan: Plan, member: Member):
+    # Labels, row order, lateness tolerance and hidden dialog fields do not change the trigger.
+    rule = None
+    if s := member.schedule:
+        rule = [plan.offset, s.mode, s.clock]
+        if s.mode in ("once", "interval"):
+            rule.append(s.day)
+        if s.mode == "weekly":
+            rule.append(s.weekday)
+        if s.mode == "interval":
+            rule.append(s.interval)
+    return digest([plan.id, plan.account, member.id, member.kind, member.target, rule])
+
+
+class TimingStore:
+    """Keep the latest timestamps for timed rows and rows with a cooldown."""
+
+    def __init__(self, plan: Plan):
+        self.keys = {m.id: _timing_key(plan, m) for m in plan.members if m.enabled and (m.schedule or m.cooldown)}
+        self.records = {}
+        if self.keys and QUEUE_TIMING_FILE.exists():
+            self.records = json.loads(QUEUE_TIMING_FILE.read_bytes())
+
+    def load(self) -> dict[str, History]:
+        return {uid: History(**self.records[key]) for uid, key in self.keys.items() if key in self.records}
+
+    def save(self, history: dict[str, History]):
+        changed = False
+        for uid, key in self.keys.items():
+            h = history[uid]
+            if h.last_slot < 0 and h.start is None:
+                continue
+            times = {"last_slot": h.last_slot, "start": h.start, "end": h.end}
+            if self.records.get(key) != times:
+                self.records[key] = times
+                changed = True
+        if changed:
+            atomic_write(QUEUE_TIMING_FILE, json.dumps(self.records, separators=(",", ":")).encode())
 
 
 def save_plan(name, plan, path=QUEUE_PLANS_FILE, *, overwrite=False):
@@ -76,82 +112,3 @@ def legacy_plans(config_dir, route_file=ROUTE_PLANS_FILE, patrol_file=PATROL_PLA
                     skipped.append(f"{key} · {name} #{i + 1}")
             if members:
                 yield f"{key} · {name}", Plan(tuple(members), id=digest([str(config_dir), kind, name])[:32])
-
-
-def _replace(path, content):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
-        try:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        except BaseException:
-            f.close()
-            tmp.unlink(missing_ok=True)
-            raise
-    try:
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-class RuntimeStore:
-    def __init__(self, path=QUEUE_RUNTIME_FILE):
-        self.path = Path(path)
-        self.hold = self.path.with_suffix(".hold")
-        self.backup = self.path.with_suffix(".previous.json")
-        self.trial_path = self.path.with_suffix(".trial.json")
-        self._previous = None
-
-    @contextmanager
-    def claim(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        lock = QLockFile(str(self.path) + ".lock")
-        lock.setStaleLockTime(0)
-        if not lock.tryLock(0):
-            raise BlockingIOError(str(self.path))
-        try:
-            yield
-        finally:
-            lock.unlock()
-
-    def read(self, *, trial=False) -> State | None:
-        path = self.trial_path if trial else self.path
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            if not trial and self.backup.exists():
-                raise ValueError(f"Missing queue state: {self.path}") from None
-            return None
-        try:
-            raw = json.loads(data)
-            if digest(raw["data"]) != raw["sha256"]:
-                raise ValueError("Checksum mismatch")
-            state = State.parse(raw["data"])
-            if trial and not state.unconfirmed:
-                raise ValueError("Invalid trial receipt")
-        except (AttributeError, ValueError, KeyError, TypeError, OverflowError) as exc:
-            raise ValueError(f"Invalid queue state: {path}") from exc
-        if not trial:
-            self._previous = data
-        return state
-
-    def latest(self):
-        return self.read(trial=True) or self.read()
-
-    def save(self, state, *, trial=False):
-        # A trial performs real actions. Keep only the unresolved submission,
-        # separate from the previous normal run and its backup.
-        if trial and not state.unconfirmed:
-            self.trial_path.unlink(missing_ok=True)
-            return
-        payload = asdict(state)
-        data = json.dumps({"data": payload, "sha256": digest(payload)}, allow_nan=False, separators=(",", ":")).encode()
-        if trial:
-            _replace(self.trial_path, data)
-            return
-        if self._previous is not None and self._previous != data:
-            _replace(self.backup, self._previous)
-        _replace(self.path, data)
-        self._previous = data

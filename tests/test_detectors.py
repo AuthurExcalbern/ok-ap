@@ -1,16 +1,9 @@
-"""Action 生命周期与识别层测试。
-
-识别层适配器不依赖真实截图：用假任务对象提供 ``find_feature`` / ``find_one`` /
-``yolo_detect`` / ``ocr`` / ``find_button``，验证参数是否正确转发、返回值是否
-归一成 ``Hit``。
-
-生命周期用假时钟 + 假 frame 驱动，覆盖三阶段的各条分支：
-前置条件超时、settle、A≠C、动作重试、持续阶段的 B 未命中即停 / C 命中即成功。
-"""
+"""单帧识别器、滚动和点击适配测试。"""
 
 import unittest
 from typing import Any, cast
 
+import numpy as np
 from ok import Box
 
 from src.core.base_game_task import BaseGameTask
@@ -33,11 +26,7 @@ from src.core.detector import (
 
 
 class FakeTask(BaseGameTask):
-    """假任务：记录调用参数，返回预设结果。
-
-    继承 BaseGameTask 以复用真实的 ``_resolve_detector`` / ``wait_expectation`` /
-    ``wait_action_result`` / ``loop`` / ``detect_with_scroll`` 实现——只替换框架交互（截图 / 识别 / 计时）。
-    """
+    """记录调用参数并返回预设的单帧结果。"""
 
     def __init__(self):
         self.now = 0.0
@@ -65,9 +54,6 @@ class FakeTask(BaseGameTask):
     def detect_with_scroll(self, *args, **kwargs):
         return BaseGameTask.detect_with_scroll(cast(Any, self), *args, **kwargs)
 
-    def _detect_with_scroll(self, *args, **kwargs):
-        return BaseGameTask._detect_with_scroll(cast(Any, self), *args, **kwargs)
-
     def scroll(self, x, y, count, after_sleep=0):
         self.calls.append(("scroll", (x, y, count)))
         if after_sleep:
@@ -86,27 +72,6 @@ class FakeTask(BaseGameTask):
 
     def sleep(self, timeout):
         self.now += timeout
-
-    def wait_until(
-        self,
-        condition,
-        time_out=0,
-        pre_action=None,
-        post_action=None,
-        settle_time=-1,
-        raise_if_not_found=False,
-        *,
-        refresh_frame=True,
-    ):
-        """简化 settle：条件成立后需连续两次成立（对应 settle_time > 0）。"""
-        result = condition()
-        if not result:
-            return None
-        if settle_time and settle_time > 0:
-            self.now += settle_time
-            if not condition():
-                return None
-        return result
 
     def log_info(self, message, notify=False, images=None, screenshot=False):
         self.logs.append(str(message))
@@ -460,355 +425,6 @@ class TestCombinators(unittest.TestCase):
         self.assertIsNone(detector.detect(object()))
 
 
-# ── 生命周期 ────────────────────────────────────────────────
-
-
-def _always(value):
-    """构造一个恒返回 value 的判据。"""
-    return PredicateDetector(lambda frame: value, name=f"always_{value}")
-
-
-def _sequence(values):
-    """构造按调用次序返回的判据；耗尽后重复最后一个值。"""
-    state = {"i": 0}
-
-    def predicate(frame):
-        index = min(state["i"], len(values) - 1)
-        state["i"] += 1
-        return values[index]
-
-    return PredicateDetector(predicate, name="sequence")
-
-
-class TestWaitExpectation(unittest.TestCase):
-    def setUp(self):
-        self.task = FakeTask()
-        self.task.frames = [object()]
-
-    def test_hit(self):
-        self.assertIsNotNone(self.task.wait_expectation(_always(box(1, 1)), time_out=1))
-
-    def test_miss(self):
-        self.assertIsNone(self.task.wait_expectation(_always(None), time_out=1))
-
-
-class TestWaitActionResult(unittest.TestCase):
-    def setUp(self):
-        self.task = FakeTask()
-        self.task.frames = [object()]
-        self.actions = []
-
-    def _record(self, name):
-        def action(hit):
-            self.actions.append((name, hit.box.x if hit.box else None))
-
-        return action
-
-    # ── 阶段一：前置条件 ──
-
-    def test_condition_miss_returns_false_without_action(self):
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(None),
-            time_out=0.5,
-        )
-        self.assertFalse(result)
-        self.assertEqual(self.actions, [])
-
-    def test_condition_miss_raises_when_requested(self):
-        from ok import WaitFailedException
-
-        with self.assertRaises(WaitFailedException):
-            self.task.wait_action_result(
-                action=self._record("main"),
-                condition=_always(None),
-                time_out=0.3,
-                raise_if_not_found=True,
-            )
-
-    def test_condition_timeout_elapsed(self):
-        start = self.task.now
-        self.task.wait_action_result(action=self._record("a"), condition=_always(None), time_out=1.0)
-        self.assertGreater(self.task.now - start, 0.5)
-
-    # ── 阶段二：动作 + 验证 ──
-
-    def test_action_runs_when_condition_hits(self):
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(box(4, 4)),
-            time_out=1,
-        )
-        self.assertTrue(result)
-        self.assertEqual(self.actions, [("main", 4)])
-
-    def test_expect_none_returns_immediately(self):
-        """expect=None 的契约是「动作成功即返回」。"""
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(box(1, 1)),
-            expect=None,
-            time_out=1,
-        )
-        self.assertTrue(result)
-        self.assertEqual(len(self.actions), 1)
-
-    def test_expect_hit_returns_true(self):
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(box(1, 1)),
-            expect=_always(box(9, 9)),
-            time_out=1,
-        )
-        self.assertTrue(result)
-        assert isinstance(result, Hit)
-        self.assertEqual(result.box, box(9, 9))
-        self.assertEqual(len(self.actions), 1)
-
-    def test_expect_miss_retries_up_to_max_attempts(self):
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(box(1, 1)),
-            expect=_always(None),
-            time_out=1,
-            max_attempts=3,
-        )
-        self.assertFalse(result)
-        self.assertEqual(len(self.actions), 3)
-
-    def test_a_differs_from_c(self):
-        """核心能力：A 与 C 可用不同判据。"""
-        condition = _always(box(1, 1))  # A：元素在左上
-        expect = _always(box(500, 500))  # C：但期待右下出现结果
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=condition,
-            expect=expect,
-            time_out=1,
-        )
-        self.assertTrue(result)
-
-    def test_action_delay_and_after_sleep_respected(self):
-        self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(box(1, 1)),
-            time_out=1,
-            action_delay=0.25,
-            after_sleep=0.5,
-        )
-        self.assertAlmostEqual(self.task.now, 0.75, places=2)
-
-    def test_fresh_frame_used_for_action_target(self):
-        """条件命中后要重取帧拿最新 box（防移动图标位移）。"""
-        condition = _sequence([box(1, 1), box(99, 99)])
-        self.task.wait_action_result(
-            action=self._record("main"),
-            condition=condition,
-            time_out=1,
-        )
-        self.assertEqual(self.actions, [("main", 99)])
-
-    def test_falls_back_to_original_hit_when_refresh_misses(self):
-        condition = _sequence([box(7, 7), None])
-        self.task.wait_action_result(
-            action=self._record("main"),
-            condition=condition,
-            time_out=1,
-        )
-        self.assertEqual(self.actions, [("main", 7)])
-
-    # ── 阶段三：持续阶段 ──
-
-    def test_while_condition_repeats_until_miss(self):
-        """B 持续命中则重复附加动作；B 未命中立即停止。"""
-        # 首次（阶段一）命中，之后 B 连续三次命中，第四次未命中
-        while_hits = _sequence([box(1, 1), box(1, 1), box(1, 1), None])
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(box(1, 1)),
-            expect=_always(None),
-            while_condition=while_hits,
-            repeat_action=self._record("extra"),
-            max_attempts=1,
-            time_out=5,
-        )
-        self.assertFalse(result)
-        self.assertEqual([a[0] for a in self.actions], ["main", "extra", "extra", "extra"])
-
-    def test_while_condition_c_hit_ends_success(self):
-        """C 在持续阶段命中 → 结束并判定成功。"""
-
-        call_count = {"n": 0}
-
-        def expect_predicate(frame):
-            call_count["n"] += 1
-            return box(9, 9) if call_count["n"] > 2 else None
-
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(box(1, 1)),
-            expect=PredicateDetector(expect_predicate, name="expect"),
-            while_condition=_always(box(1, 1)),
-            repeat_action=self._record("extra"),
-            max_attempts=1,
-            time_out=5,
-        )
-        self.assertTrue(result)
-
-    def test_max_repeat_limits_extra_actions(self):
-        while_hits = _sequence([box(1, 1), box(1, 1), box(1, 1), box(1, 1), box(1, 1)])
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(box(1, 1)),
-            expect=_always(None),
-            while_condition=while_hits,
-            repeat_action=self._record("extra"),
-            max_attempts=1,
-            max_repeat=2,
-            time_out=5,
-        )
-        self.assertFalse(result)
-        self.assertEqual([a[0] for a in self.actions], ["main", "extra", "extra"])
-
-    def test_while_condition_none_skips_stage_three(self):
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(box(1, 1)),
-            expect=_always(None),
-            max_attempts=1,
-            time_out=5,
-        )
-        self.assertFalse(result)
-        self.assertEqual([a[0] for a in self.actions], ["main"])
-
-    def test_expect_none_returns_before_stage_three(self):
-        """expect=None 时不会进入持续阶段（动作成功即返回）。"""
-        result = self.task.wait_action_result(
-            action=self._record("main"),
-            condition=_always(box(1, 1)),
-            expect=None,
-            while_condition=_always(box(1, 1)),
-            repeat_action=self._record("extra"),
-            time_out=5,
-        )
-        self.assertTrue(result)
-        self.assertEqual([a[0] for a in self.actions], ["main"])
-
-    # ── condition 为 None 时跳过等待直接执行 ──
-
-    def test_condition_none_executes_action_directly(self):
-        """condition 默认为 None，且不等待直接执行。"""
-        executed = []
-        result = self.task.wait_action_result(action=lambda hit: executed.append(hit))
-        self.assertTrue(result)
-        self.assertEqual(executed, [None])
-        self.assertEqual(self.task.now, 0.0)  # 没有发生 time_out 等待
-
-    def test_condition_none_with_zero_arg_action(self):
-        """action 可以是 0 参数可调用对象。"""
-        executed = []
-        result = self.task.wait_action_result(action=lambda: executed.append("run"))
-        self.assertTrue(result)
-        self.assertEqual(executed, ["run"])
-
-    def test_condition_none_with_expect(self):
-        """condition=None 时，expect 仍然正常工作并返回 expect 的 Hit。"""
-        count = []
-        result = self.task.wait_action_result(
-            action=lambda: count.append(1),
-            expect=_always(box(10, 10)),
-        )
-        self.assertTrue(result)
-        assert isinstance(result, Hit)
-        self.assertEqual(result.box, box(10, 10))
-        self.assertEqual(len(count), 1)
-
-    def test_returns_expect_hit_object(self):
-        """命中 expect 时返回 expect 的完整 Hit 对象。"""
-        expected_hit = Hit(box=box(12, 34), confidence=0.95, text="confirm")
-        detector = PredicateDetector(lambda frame: expected_hit)
-        result = self.task.wait_action_result(
-            action=lambda: None,
-            expect=detector,
-        )
-        self.assertIs(result, expected_hit)
-        assert isinstance(result, Hit)
-        self.assertEqual(result.box, box(12, 34))
-        self.assertEqual(result.text, "confirm")
-
-    def test_expect_miss_returns_none(self):
-        """expect 未命中返回 None。"""
-        result = self.task.wait_action_result(
-            action=lambda: None,
-            expect=_always(None),
-            max_attempts=1,
-        )
-        self.assertIsNone(result)
-
-    def test_condition_none_expect_miss_retries(self):
-        """condition=None 时，expect 未命中会按 max_attempts 重试。"""
-        count = []
-        result = self.task.wait_action_result(
-            action=lambda: count.append(1),
-            expect=_always(None),
-            max_attempts=3,
-        )
-        self.assertFalse(result)
-        self.assertEqual(len(count), 3)
-
-    def test_condition_none_with_draw_does_not_crash(self):
-        """condition=None 时开启 draw 不会报错。"""
-        result = self.task.wait_action_result(
-            action=lambda: None,
-            draw=True,
-        )
-        self.assertTrue(result)
-
-    def test_condition_none_raise_if_not_found_not_triggered(self):
-        """condition=None 时 raise_if_not_found 不会抛出异常，直接执行。"""
-        executed = []
-        result = self.task.wait_action_result(
-            action=lambda: executed.append("ok"),
-            raise_if_not_found=True,
-        )
-        self.assertTrue(result)
-        self.assertEqual(executed, ["ok"])
-
-    def test_zero_arg_action_with_condition(self):
-        """即便指定了 condition，0 参数 action 也能正常执行。"""
-        executed = []
-        result = self.task.wait_action_result(
-            condition=_always(box(1, 1)),
-            action=lambda: executed.append("run"),
-        )
-        self.assertTrue(result)
-        self.assertEqual(executed, ["run"])
-
-    def test_zero_arg_repeat_action(self):
-        """repeat_action 也支持 0 参数。"""
-        executed = []
-        while_hits = _sequence([box(1, 1), box(1, 1), None])
-        result = self.task.wait_action_result(
-            action=lambda: None,
-            expect=_always(None),
-            while_condition=while_hits,
-            repeat_action=lambda: executed.append("repeat"),
-            time_out=5,
-        )
-        self.assertFalse(result)
-        self.assertEqual(executed, ["repeat", "repeat"])
-
-    def test_zero_arg_action_raising_type_error_not_wrapped(self):
-        """0 参数动作内部抛出 TypeError 时，不应被转为 'takes 0 positional arguments but 1 was given'。"""
-
-        def bad_action():
-            return 1 + "a"  # ty: ignore[unsupported-operator]  刻意触发 TypeError 验证不被误包装
-
-        with self.assertRaises(TypeError) as ctx:
-            self.task.wait_action_result(action=bad_action)
-        self.assertIn("unsupported operand type", str(ctx.exception))
-
-
 class TestScrollDelay(unittest.TestCase):
     def test_scroll_waits_after_operation(self):
         from unittest.mock import patch
@@ -994,6 +610,32 @@ class TestDetectorResolution(unittest.TestCase):
         inv = InvertedDetector(inner, box=Box(1, 1, 10, 10))
         self.task._resolve_detector(inv)
         self.assertIs(inner._task, self.task)
+
+    def test_scroll_retries_lost_wheel_without_counting_new_pages(self):
+        page = np.zeros((120, 120, 3), np.uint8)
+        target = page.copy()
+        self.task.frames = [page, None, page, page, target]
+        box = Box(0, 0, 100, 100)
+        hit = self.task.detect_with_scroll(
+            PredicateDetector(lambda frame: frame is target, box=box),
+            box,
+            max_scrolls=1,
+            max_attempts=1,
+        )
+        self.assertIs(hit.box, box)
+        self.assertEqual([c[0] for c in self.task.calls], ["scroll"] * 3)
+
+    def test_scroll_stops_when_the_list_is_obscured(self):
+        page = np.zeros((120, 120, 3), np.uint8)
+        self.task.frames = [page, page.copy()]
+        hit = self.task.detect_with_scroll(
+            PredicateDetector(lambda _: False),
+            Box(0, 0, 100, 100),
+            visible=lambda frame: frame is page,
+            raise_if_not_found=False,
+        )
+        self.assertIsNone(hit)
+        self.assertEqual([c[0] for c in self.task.calls], ["scroll"])
 
     def test_detect_with_scroll_auto_attaches_ocr_detector(self):
         """detect_with_scroll 必须自动调用 _resolve_detector 绑定宿主。"""

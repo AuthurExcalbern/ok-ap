@@ -205,12 +205,13 @@ class CommissionDailyTask(BaseGameTask):
 
     def _get_power(self):
         for frame in self.loop(3, raise_if_time_out=CannotFindException("Failed to get power.")):
-            if (power := self._read_power(frame, BOARD_POWER_BOX)) is not None:
+            if frame is not None and (power := self._read_power(frame, BOARD_POWER_BOX)) is not None:
                 return power
 
-    def _chest_action(self, frame, claim, cost):
+    def _chest_action(self, frame, claim, cost, *, power=None):
         """每帧只决定一次点击。展开、选倍数、确认领取分别使用新帧。"""
-        power = self._read_power(frame, CHEST_POWER_BOX)
+        if power is None:
+            power = self._read_power(frame, CHEST_POWER_BOX)
         if power is None or power < cost:
             return None
         target = min(3, power // cost)
@@ -262,6 +263,8 @@ class CommissionDailyTask(BaseGameTask):
         investigate = self.lang.commission.matchers_for_all_locales("investigate_objective")
         reward = self.lang.commission.matchers_for_all_locales("reward_objective")
         for frame in self.loop(time_out):
+            if frame is None or self.is_loading_screen(frame):
+                continue
             enabled = self._game_auto_combat_enabled(frame)
             if enabled is None:
                 continue
@@ -291,6 +294,8 @@ class CommissionDailyTask(BaseGameTask):
         listing = OcrDetector(match=names, box=scroll_box)
 
         for frame in self.loop(120):
+            if frame is None:
+                continue
             initial_auto = self._game_auto_combat_enabled(frame)
             if initial_auto is not None:
                 break
@@ -309,11 +314,12 @@ class CommissionDailyTask(BaseGameTask):
                 self.sleep(self.once_sleep_time)
                 continue
 
-            if self.ui_page_appear(page) and (
+            if self._ui_page_appear_in_frame(page, frame) and (
                 result := self.detect_with_scroll(
                     detector=listing,
                     box=scroll_box,
                     scroll_count=10,
+                    visible=lambda current: self._ui_page_appear_in_frame(page, current),
                     raise_if_not_found=False,
                 )
             ):
@@ -327,8 +333,14 @@ class CommissionDailyTask(BaseGameTask):
         self._finish_commission(use_game_auto and initial_auto, COMMISSION_COSTS[group])
 
     def _finish_commission(self, auto_confirmed, cost):
-        submitted = False
+        submitted_power = None
+        settled = False
         for frame in self.loop(480):
+            if frame is None:
+                continue
+            if self.is_loading_screen(frame):
+                settled |= submitted_power is not None
+                continue
             enabled = self._game_auto_combat_enabled(frame)
             if enabled is not None:
                 if enabled:
@@ -343,22 +355,29 @@ class CommissionDailyTask(BaseGameTask):
                 frame=frame,
                 thresholds=COMMISSION_RETURN_BUTTON,
             ):
+                settled = True
                 self.click(box)
                 self.sleep(0.1)
                 continue
-            if not submitted and (
-                claim := self.find_button(
-                    self.box_of_screen(*CHEST_CLAIM_BOX),
-                    frame=frame,
-                    thresholds=CHEST_CLAIM_BUTTON,
-                )
+            if claim := self.find_button(
+                self.box_of_screen(*CHEST_CLAIM_BOX),
+                frame=frame,
+                thresholds=CHEST_CLAIM_BUTTON,
             ):
-                if action := self._chest_action(frame, claim, cost):
+                power = self._read_power(frame, CHEST_POWER_BOX)
+                if submitted_power is not None and power is not None and power != submitted_power:
+                    settled = True
+                if (
+                    not settled
+                    and power is not None
+                    and (action := self._chest_action(frame, claim, cost, power=power))
+                ):
+                    if action is claim:
+                        submitted_power = power
                     self.click(action)
-                    submitted = action is claim
                 self.sleep(self.once_sleep_time)
                 continue
-            if any(self.ui_page_appear(page) for page in COMMISSION_PAGES.values()):
+            if any(self._ui_page_appear_in_frame(page, frame) for page in COMMISSION_PAGES.values()):
                 break
 
     def run(self):

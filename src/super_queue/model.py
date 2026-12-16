@@ -2,7 +2,7 @@
 
 import json
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -153,7 +153,6 @@ class Plan:
     threshold: int = 120
     account: str = ""
     offset: int | None = None
-    auto_resume: bool = False
     failure_limit: int = 3
     isolate_seconds: int = 1800
     version: int = 1
@@ -164,7 +163,6 @@ class Plan:
             or self.version != 1
             or not valid_id(self.id)
             or type(self.production) is not bool
-            or type(self.auto_resume) is not bool
             or not isinstance(self.account, str)
             or (self.offset is not None and (type(self.offset) is not int or not -720 <= self.offset <= 840))
             or not all(
@@ -183,6 +181,7 @@ class Plan:
         if not isinstance(raw, dict) or not {"id", "version", "members"} <= raw.keys():
             raise ValueError("Invalid plan header")
         data = raw.copy()
+        data.pop("auto_resume", None)  # Older saved plans included this option.
         members = []
         for row in data.pop("members"):
             if not isinstance(row, dict) or "id" not in row:
@@ -191,7 +190,3 @@ class Plan:
             schedule = values.pop("schedule", None)
             members.append(Member(**values, schedule=None if schedule is None else Schedule(**schedule)))
         return cls(tuple(members), **data)
-
-    @property
-    def revision(self):
-        return digest(asdict(self))

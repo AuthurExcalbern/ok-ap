@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from src.account.context import AccountScope
 from src.account.login import login_account
 from src.account.store import parse_account_list_text, resolve_account_id
-from src.tasks.account_session import switching_accounts
+from src.tasks.account_session import prepare_account_switch
 
 if TYPE_CHECKING:
     from src.core.base_game_task import BaseGameTask
@@ -90,17 +90,17 @@ class AccountMixin(BaseGameTask):
         ctx = vars(self).get("queue_context")
         options = ctx.member.options if ctx else {}
         independent = self.config.get("多账户独立配置", False)
-        with switching_accounts(self, ctx):
-            for index, account in enumerate(accounts):
-                username = account["username"]
-                self.log_info(
-                    self.tr("开始第 {idx}/{total} 个账号({suffix}){log_suffix}").format(
-                        idx=index + 1, total=len(accounts), suffix=username[-4:], log_suffix=account_log_suffix
-                    )
+        prepare_account_switch(self, ctx)
+        for index, account in enumerate(accounts):
+            username = account["username"]
+            self.log_info(
+                self.tr("开始第 {idx}/{total} 个账号({suffix}){log_suffix}").format(
+                    idx=index + 1, total=len(accounts), suffix=username[-4:], log_suffix=account_log_suffix
                 )
-                self._logged_in = False
-                if self.login_flow(username) is not True:
-                    raise RuntimeError(self.tr("未能确认切换账号，已停止日常任务。"))
-                scope = AccountScope.load(account["account_id"], username=username, independent=independent)
-                with self.use_account(scope, options=options):
-                    yield index, len(accounts)
+            )
+            self._logged_in = False
+            if self.login_flow(username) is not True:
+                raise RuntimeError(self.tr("未能确认切换账号，已停止日常任务。"))
+            scope = AccountScope.load(account["account_id"], username=username, independent=independent)
+            with self.use_account(scope, options=options):
+                yield index, len(accounts)

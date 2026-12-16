@@ -4,7 +4,7 @@
 未命中返回 ``[]``。因此本适配器无需做坐标提取。
 
 另注：``ocr()`` 内部会自动画调试框（``emit_draw_box("ocr"+name, ...)``），
-所以 ``wait_action_result(draw=True)`` 对 OCR 判据不应重复绘制。
+所以 ``截图循环`` 对 OCR 判据不应重复绘制。
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ class OcrDetector:
         if self._task is None:
             raise RuntimeError(
                 f"{self.__class__.__name__} 未绑定任务宿主，"
-                "请先调用 attach(task) 或通过任务辅助方法（如 wait_action_result / detect_with_scroll）调用"
+                "请先调用 attach(task) 或通过任务辅助方法（如 detect_with_scroll）调用"
             )
         boxes = self._task.ocr(
             box=self._box,
