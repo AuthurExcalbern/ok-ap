@@ -7,14 +7,15 @@
 Python 模块文件统一用 `snake_case.py`，`tests/` 中的测试文件用 `test_*.py`；
 类名保持 `PascalCase`。
 
-**框架版本锁定 `ok-script==3.0.23`**（`pyproject.toml` + `uv.lock` 为唯一来源）。
+**框架版本锁定 `ok-script==3.0.27`**（`pyproject.toml` + `uv.lock` 为唯一来源）。
 
 ### 目录职责
 
 | 目录 | 职责 |
 |------|------|
-| `main.py` / `main_debug.py` | 正式和调试入口。框架通过 `src/globals.py` 的 `my_app` 钩子安装项目补丁，CLI 共用此入口 |
-| `src/config.py` | ok-script 应用配置：窗口、OCR、模板匹配、任务与 Tab 注册 |
+| `main.py` / `main_debug.py` | 正式和调试入口。框架通过 `src/globals.py` 的 `my_app` 钩子安装其余启动补丁，CLI 共用此入口 |
+| `src/config.py` | 在框架初始化前安装窗口捕获和时间戳补丁，配置窗口、OCR、模板匹配、任务与 Tab |
+| `cloud/browser.py` | 云游戏专用 Edge 会话。复用框架 WebRTC 取帧，在浏览器事件循环内启动和关闭项目的 Playwright 驱动 |
 | `src/core/base_game_task.py` | **任务基类**：暂停感知计时、临时睡眠检查、配置迁移、异常处理、配置分组 |
 | `src/core/base_mixin/runtime_mixin.py` | 通用能力库：分辨率映射、点击验证、YOLO 检测、画面稳定判定、键鼠 |
 | `src/core/base_mixin/map_mixin.py` | 区域地图与世界地图导航、玩家定位、传送和到达验证 |
@@ -94,7 +95,8 @@ Python 模块文件统一用 `snake_case.py`，`tests/` 中的测试文件用 `t
 拖拽使用左键并移动系统光标。失焦时中断后续拖拽，仍允许释放已经按下的键和鼠标按钮。
 路线、音游等调用 `send_key_down(..., activate=False)` 或被动转向时
 只核对焦点，失焦返回 `False`。
-输入恢复最小化窗口时会关闭该窗口原有的 WGC 会话，下次取帧重新建立。框架仍可能因最小化暂停任务。
+输入恢复最小化窗口时会重建该窗口的 WGC 会话。仅关闭旧会话会导致执行器的
+`connected()` 检查失败，无法继续取帧。框架仍可能因最小化暂停任务。
 
 本机仅提供 `WGC` 和 `BitBlt_RenderFull`，默认优先 WGC。`src/config.py` 在框架筛选后端前安装
 `src/patches/window_capture_patch.py`，升级 ok-script 时需复核两个入口。
@@ -1054,12 +1056,13 @@ META = {
   避免相邻 A/D 单键被游戏合成为紫色双键；重触发时保留至少 15 ms 抬起态。
   长度和短/长分类通过多帧确认，单帧背景粘连或身体缺失不能改写已确认的长按。
   演奏期间通过 `self.loop` 独占任务循环，定时等待可由停止事件打断。
-- `src/patches/capture_timestamp_patch.py`：
-  为 WGC 保留 `SystemRelativeTime`，100 ns 单位转为
-  与 `perf_counter` 一致的 QPC 秒数。时间戳在取帧锁内与返回画面配对，按调用线程保存，
-  避免截图预览覆盖任务正在使用的观测时间；取帧失败时清除旧时间戳。
-  补丁针对锁定的 ok-script 3.0.23，升级时复核截图生命周期；
-  其它截图方式使用截图耗时的中点估计，无法保证相同的时序精度。
+- `src/patches/capture_timestamp_patch.py` 在本机和子会话首次连接前将
+  `OK_WGC_BACKEND` 默认设为 `python`。在 `PythonWGCSession.convert_dx_frame`
+  读取 `SystemRelativeTime`，从 100 ns 单位换算为与 `perf_counter` 一致的 QPC 秒数。
+  `WindowsGraphicsCaptureMethod._do_get_frame` 在取帧锁内将时间戳与整帧配对，按调用线程保存。
+  预览线程、区域读取和 GPU 识别不覆盖任务整帧的观测时间，整帧取帧失败时清除旧时间戳。
+  显式设置 `native` 或 `auto` 时沿用框架选择。ok-script 3.0.27 的原生 WGC 未提供
+  帧时间戳，音游在此后端及其他无时间戳的后端使用截图耗时的中点估计。
 - 停用、暂停、失焦、退出、截图中断和异常均清理持键；清理直接调用交互层，避免框架
   `check_enabled()` 在停用后阻止 key-up。看门线程只负责终止输入，不截图也不按新键。
 - `tests/test_auto_rhythm_task.py` 覆盖真实截图、640×360 到 4K、超宽屏/竖屏/窗口比例、

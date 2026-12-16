@@ -122,6 +122,7 @@ class BrowserSession(BrowserCaptureMethod):
 
     def __init__(self, profile):
         self.profile = Path(profile).resolve()
+        self.playwright = None
         self.inputs = None
         self._screencasting = False
         self._stream_frames = threading.local()
@@ -193,7 +194,7 @@ class BrowserSession(BrowserCaptureMethod):
     async def _launch_browser_async(self):
         self.playwright = await async_playwright().start()
         # The upstream launcher brings its page to the foreground to find its HWND.
-        # Keep its private Playwright pipe, create our first window minimized and
+        # Use a private Playwright pipe, create our first window minimized and
         # find it by the dedicated browser process, independently of its page title.
         self.browser = await self.playwright.chromium.launch_persistent_context(
             str(self.profile),
@@ -267,6 +268,16 @@ class BrowserSession(BrowserCaptureMethod):
         self._relay = f"https://{token_hex(16)}.invalid"
         await page.route(self._relay + "/*", self._serve_relay)
         await self._open_lobby(page)
+
+    async def _close_async(self):
+        # ok-script 3.0.27 uses CDP directly. Our Playwright driver must stop on
+        # the browser loop after its context closes, including failed launches.
+        try:
+            await super()._close_async()
+        finally:
+            driver, self.playwright = self.playwright, None
+            if driver is not None:
+                await driver.stop()
 
     async def _serve_relay(self, route):
         request = route.request

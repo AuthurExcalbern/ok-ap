@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import numpy as np
 import win32gui
@@ -55,6 +55,35 @@ class OfflineBrowser(browser.BrowserSession):
 class BrowserTests(unittest.TestCase):
     def setUp(self):
         self.bindings = self.enterContext(patch.object(key_mapping, "_bindings", {}))
+
+    def test_playwright_stops_after_context_close_and_only_once(self):
+        session = browser.BrowserSession(".")
+        self.addCleanup(session.close)
+        driver = AsyncMock()
+        session.playwright = driver
+        session.browser = driver.context
+        self.assertTrue(session._loop_ready.wait(1))
+        session.close()
+        session.close()
+        driver.context.close.assert_awaited_once_with()
+        driver.stop.assert_awaited_once_with()
+        self.assertEqual(driver.method_calls, [call.context.close(), call.stop()])
+        self.assertIsNone(session.playwright)
+        self.assertTrue(session.loop.is_closed())
+
+    def test_failed_browser_launch_stops_playwright_before_retry(self):
+        session = browser.BrowserSession(".")
+        self.addCleanup(session.close)
+        driver = AsyncMock()
+        driver.chromium.launch_persistent_context.side_effect = RuntimeError("launch failed")
+        with patch.object(browser, "async_playwright") as factory:
+            factory.return_value.start = AsyncMock(return_value=driver)
+            with self.assertRaisesRegex(RuntimeError, "launch failed"):
+                session.start_browser()
+        driver.stop.assert_awaited_once_with()
+        self.assertIsNone(session.playwright)
+        session.close()
+        driver.stop.assert_awaited_once_with()
 
     def test_shiny_confirmation_counts_each_decoded_frame_once_per_stream(self):
         session = browser.BrowserSession(".")

@@ -191,9 +191,15 @@ class WindowChoiceTests(unittest.TestCase):
         picker.refresh()
         self.assertIn("官方云游戏", picker.window_combo.itemText(1))
         guard = browser.GUARD.replace(browser.ORIGIN, FIXTURE_ORIGIN)
+        # 仅还原传给 Edge 的变量。Windows 上清空并重写整个环境会丢失值为空的 Git 配置。
+        previous_layer = os.environ.get("__COMPAT_LAYER")
+        if previous_layer is None:
+            self.addCleanup(os.environ.pop, "__COMPAT_LAYER", None)
+        else:
+            self.addCleanup(os.environ.__setitem__, "__COMPAT_LAYER", previous_layer)
+        os.environ["__COMPAT_LAYER"] = "RunAsInvoker"
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.dict(os.environ, {"__COMPAT_LAYER": "RunAsInvoker"}),
             patch.object(browser, "PROFILE", Path(tmp)),
             patch.object(browser, "ORIGIN", FIXTURE_ORIGIN),
             patch.object(browser, "GUARD", guard),

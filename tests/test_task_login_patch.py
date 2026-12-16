@@ -655,7 +655,7 @@ class TestTaskLoginPatch(unittest.TestCase):
         for frame in frames_by_name.values():
             self.assertIsNotNone(frame)
 
-        # ty: ignore[invalid-argument-type]  ok-script 3.0.23 FeatureSet.__init__ 漏标 str | None
+        # ty: ignore[invalid-argument-type]  ok-script 3.0.27 FeatureSet.__init__ 漏标 str | None
         feature_set = FeatureSet(debug=False, coco_json=None, **config["template_matching"])
         executor = _make_executor()
         executor.feature_set = feature_set
