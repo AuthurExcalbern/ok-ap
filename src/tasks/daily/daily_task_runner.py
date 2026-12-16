@@ -269,8 +269,6 @@ class DailyTaskRunner:
                 for index, item in enumerate(self.task_items):
                     if ctx and index < ctx.checkpoint.get("next", 0):
                         continue
-                    if ctx:
-                        ctx.before_action()
                     key, func = item[0], item[1]
                     predicate = item[2] if len(item) > 2 else None
                     self.execute_task(key, func, predicate)

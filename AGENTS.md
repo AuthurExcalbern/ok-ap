@@ -34,10 +34,12 @@
   不扫描旧目录、不继承共享配置或旧任务选择、不混读旧路段。
   新建或有效 V3 路线缺少配置时从 `src/route/default_meta.py` 初始化，
   禁止覆盖已有用户文件。整目录复制即可迁移。
-- 超级队列方案存放在 `user_data/configs/super_queue_plans.json`，运行快照存放在
-  `user_data/super_queue/runtime.json`。试跑的未确认操作单独保存在同目录的
-  `runtime.trial.json`，核对前禁止再次启动队列。旧任务和旧方案只允许用户主动导入为草稿。
-  `src/super_queue/` 管理计划、调度和持久化。`SuperQueueTask` 由队列或管理页显式启动，
+- 超级队列方案存放在 `user_data/configs/super_queue_plans.json`。正式运行在
+  `user_data/super_queue/timing.json` 保存按方案、账号和成员区分的定时触发记录和冷却时间。
+  试跑不读写这些时间。每次启动从头调度，游标、重试和让位进度仅在本次运行内有效。
+  停止后不读写断点，也不自动启动。
+  旧任务和旧方案只允许用户主动导入为草稿。
+  `src/super_queue/` 管理方案和调度。`SuperQueueTask` 由队列或管理页显式启动，
   与手动制作 `HomeProductionTask` 互斥。终端账本在 `user_data/home/terminal.json`。
 - 通用存储、导航和调度器在 `src/route/`，路线与巡游共用 `SuperQueueTask`。
   浏览列表只静态读取类型名称，录制、回放和运行时重新加载所选路线的

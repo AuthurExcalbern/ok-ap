@@ -78,7 +78,6 @@ from src.route.shiny_scheduler import ShinyRouteCombat, ShinyScheduler
 from src.route.store import RoutePoint, RoutePose, RouteStore
 from src.route.task import BaseRouteTask, RecordingControl, TaskEventBus
 from src.super_queue.model import Member, Plan
-from src.super_queue.store import RuntimeStore
 from src.tasks.onetime.super_queue_task import SuperQueueTask
 
 
@@ -433,7 +432,6 @@ META = {"name": "观察", "scheduler": lambda task, route: Observer(task, route)
                 patch.object(ShinyScheduler, "_clear_site", return_value=False),
             ):
                 task = SuperQueueTask(Mock(), SimpleNamespace(tr=str))
-                task.runtime = RuntimeStore(self.root / "runtime.json")
                 task.pending_plan = Plan(tuple(Member("route", r.directory.name) for r in queue), production=False)
                 task.trial = not repeat
                 task.executor.device_manager.config = {}
@@ -820,7 +818,6 @@ META = {"walk": {"name": "Walk", "scheduler": CustomScheduler}}
         task.config = {"路线队列": ["saved"], "循环运行": True}
         task.loop = lambda **_: range(2)
         task.ensure_main = Mock()
-        task.runtime = RuntimeStore(self.root / "runtime.json")
         task.run_route = Mock()
         with (
             patch("src.gui.route_tab.start_task", side_effect=lambda *_: task.run()),

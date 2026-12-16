@@ -1383,14 +1383,6 @@ msgid "运行巡游"
 msgstr "Run patrol"
 
 #: src/gui/patrol_tab.py
-msgid "继续巡游"
-msgstr "Resume patrol"
-
-#: src/gui/patrol_tab.py
-msgid "从头开始"
-msgstr "Start over"
-
-#: src/gui/patrol_tab.py
 msgid "停止巡游"
 msgstr "Stop patrol"
 
@@ -2804,9 +2796,6 @@ msgstr "Next run"
 msgid "串流恢复次数已耗尽。"
 msgstr "No stream recovery attempts left."
 
-msgid "仅在固定账号和设备上异常退出后自动续跑"
-msgstr "Auto-resume after a crash on this fixed account and device only"
-
 msgid "仅运行所选路线一次。多路线和循环请在「超级队列」中设置。"
 msgstr ""
 "Run the selected route once. Use Super Queue for multiple routes and loops."
@@ -2841,10 +2830,8 @@ msgstr "Craft"
 msgid "参数覆盖（JSON）"
 msgstr "Overrides (JSON)"
 
-msgid "只写需要覆盖的参数。支持检查点的任务可在安全位置让位。"
-msgstr ""
-"Enter only the settings to override. Tasks with checkpoints can yield at a "
-"safe point."
+msgid "只写需要覆盖的参数。"
+msgstr "Enter only the settings to override."
 
 msgid "只读导入，原配置不会更改。"
 msgstr "Read-only import. Your original settings are kept."
@@ -2915,9 +2902,6 @@ msgstr "Loop"
 msgid "循环队列"
 msgstr "Loop queue"
 
-msgid "恢复上次运行"
-msgstr "Resume last run"
-
 msgid "成员"
 msgstr "Member"
 
@@ -2976,9 +2960,6 @@ msgstr "Add member"
 msgid "目标"
 msgstr "Target"
 
-msgid "目标或参数已变化，请核对检查点。"
-msgstr "Target or settings changed. Review the checkpoint."
-
 msgid "确认下单"
 msgstr "Place order"
 
@@ -2997,26 +2978,14 @@ msgstr "Type"
 msgid "终端下单"
 msgstr "Terminal order"
 
-msgid "结束该次执行"
-msgstr "End this run"
-
 msgid "继续"
 msgstr "Resume"
 
 msgid "编辑成员"
 msgstr "Edit member"
 
-msgid "自动续跑需要填写固定账号标识。"
-msgstr "Enter a fixed account ID to enable auto-resume."
-
-msgid "解除隔离"
-msgstr "Clear isolation"
-
 msgid "触发方式"
 msgstr "Trigger"
-
-msgid "设备已变化，请先核对上次运行。"
-msgstr "Device changed. Review the previous run first."
 
 msgid "试跑一轮"
 msgstr "Test one loop"
@@ -3026,14 +2995,6 @@ msgstr "Details"
 
 msgid "请从超级队列或家园终端启动。"
 msgstr "Start from Super Queue or the home terminal."
-
-msgid "请先恢复或结束上次运行的待办。"
-msgstr "Resume or close pending work from the last run first."
-
-msgid "请先核对游戏结果。仅结束这次执行，后续循环仍会再次运行。"
-msgstr ""
-"Check the in-game result first. This ends only this run. The member can run "
-"again in future loops."
 
 msgid "请先添加并启用成员。"
 msgstr "Add and enable a member first."
@@ -3053,19 +3014,20 @@ msgstr "Use system time zone"
 msgid "跳过当前"
 msgstr "Skip current"
 
-msgid "运行与恢复"
-msgstr "Run & recovery"
+msgid "运行状态"
+msgstr "Run status"
 
 msgid "运行中"
 msgstr "Running"
 
-msgid "运行中编辑的方案下次生效。请确认设备与账号一致，切换账号后需要重新核对。"
-msgstr ""
-"Edits take effect on the next start. Check the device and account. Verify "
-"again after switching accounts."
+msgid "重新启动会保留定时记录和冷却时间。运行中编辑的方案下次启动时生效。"
+msgstr "Scheduled runs and cooldowns are remembered across restarts. Plan changes take effect on the next start."
 
-msgid "运行快照与编辑方案不同"
-msgstr "Running plan differs from the draft"
+msgid "上次开始 {time}"
+msgstr "Last started {time}"
+
+msgid "当前方案已修改，下次启动时生效。"
+msgstr "Plan changes apply to the next run."
 
 msgid "运行记录已变化，请重新核对。"
 msgstr "Run history changed. Review it again."
@@ -3099,11 +3061,6 @@ msgstr "Expected backpack check at {time}"
 
 msgid "已到期，等待安全位置。"
 msgstr "Due. Waiting for a safe point."
-
-msgid "操作结果未确认，请先在「运行与恢复」中核对并结束该次执行。"
-msgstr ""
-"The last action is unconfirmed. Check the result in Run & recovery and "
-"select End this run."
 
 msgid "已跳过无效的旧配置或空行：{items}"
 msgstr "Skipped invalid legacy settings or empty rows: {items}"
@@ -3876,10 +3833,6 @@ msgstr "The last forging batch may have started. Check the forging queue in the 
 
 msgid "已核对"
 msgstr "I’ve checked"
-
-msgid "请在超级队列的队列设置中确认账号并重新绑定家园终端。"
-msgstr ""
-"Confirm the account and rebind the Home Terminal in Super Queue settings."
 
 msgid "未能确认切换账号，已停止日常任务。"
 msgstr "Could not verify the account switch. Daily tasks stopped."

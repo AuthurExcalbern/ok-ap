@@ -52,7 +52,7 @@ flowchart TD
 |---|---|
 | [home_item_grid.py](../../src/gui/home_item_grid.py) | `ItemGrid` 按常规物品 ID 显示库存、变化和可制作标记；`EquipmentGrid` 按装备 ID 展示 132 件可锻造装备、部位/待办角标与上次盘点数。中文界面支持混合汉字、全拼和首字母搜索 |
 | [home_terminal_tab.py](../../src/gui/home_terminal_tab.py) | 「道具 / 装备 / 制作详情 / 请求管理」四页签、道具数量与生产计划弹窗、装备新增数量与候选配方弹窗、规则管理及启动/停止操作 |
-| [home_inventory_task.py](../../src/tasks/onetime/home_inventory_task.py) | `HomeInventoryTask` 只调用 `refresh()` 扫描常规背包。隐藏的 `HomeProductionTask` 由终端「制作」按钮启动，持有运行锁后调用 `TerminalRunner.run()` 依次执行道具波次与装备锻造 |
+| [home_inventory_task.py](../../src/tasks/onetime/home_inventory_task.py) | `HomeInventoryTask` 只调用 `refresh()` 扫描常规背包。隐藏的 `HomeProductionTask` 由终端「制作」按钮启动，调用 `TerminalRunner.run()` 依次执行道具波次与装备锻造 |
 | [terminal.py](../../src/home/terminal.py) | `TerminalState` 记录常规库存快照、道具请求、已盘点装备 `equip_stock`、装备新增请求 `equip_requests` 和补货规则。`TerminalStore` 用短事务原子保存到 `user_data/home/terminal.json` |
 | [planner.py](../../src/home/planner.py) | `plan_items` 递归计算常规物品缺口，`plan_orders` 选择可完整交付的订单组合。只依赖静态数据和标准库 |
 | [scheduler.py](../../src/home/scheduler.py) | `TerminalRunner.advance()` 处理单轮常规道具并行批次（供超级队列随队制作复用）；`run()` 先在存在常规工作时完成道具波次，再由 `_run_equipment()` 逐条调度装备请求 |
@@ -122,7 +122,7 @@ flowchart TD
 [超级队列](super_queue.md)每次调用 `advance()` 最多处理一轮常规道具并行批次（不调度装备锻造）。
 v2 账本兼容读取 v1，并可选持久化 `equip_stock` 与 `equip_requests`。每个已确认批次记录建筑、槽位、数量、开工时间、库存基准时间与最近观察的完成量。
 同一建筑按槽位顺序估算，多个建筑取最晚完成时间。超过阈值退出面板，保存一个回访时刻。
-恢复时重新索引建筑和槽位。遇到多座同类建筑时，逐座打开详情，在稳定画面中核对本批全部槽位的物品图标和数量。
+回访时重新索引建筑和槽位。遇到多座同类建筑时，逐座打开详情，在稳定画面中核对本批全部槽位的物品图标和数量。
 只有一座完全匹配时才继续观察。没有匹配、存在多个匹配或无法读清待核对的数量时，保留批次并停止本次回访。
 离开过家园的批次要求对应物品的净增量与在制数量完全匹配。
 证据不足保留未结数量，不自动补开。普通刷新不能触发制作。
@@ -136,7 +136,7 @@ v2 账本兼容读取 v1，并可选持久化 `equip_stock` 与 `equip_requests`
 有未核实批次时拒绝替换。缺料退避使库存过期，下一次调度重新检查背包。已满足交付条件的快照保留到回访看板。
 
 账本只有一个活跃账号。`saved_rules` 按账号保管非活跃补货规则，当前规则仍在 `rules`。
-切号前在运行锁内写入 `account_review`，核对前拒绝普通写入与自动续跑。确认换绑时清除旧库存和操作回执。
+多账号日常切号前检查终端待办并将已盘点的库存标记为过期。确认换绑时清除旧库存。
 编辑窗口提交时核对打开时的账号，避免把旧窗口的请求写进新账号。
 
 家园每日通过 `DailyFeature` 选择只领取或领取后补蛋，再按需买种子。孵化桩从当前屏向下按行列倒序检查，误退到外层时丢弃旧坐标，只重扫一次。买种子、地图传送和页面拓扑仍由原模块负责。

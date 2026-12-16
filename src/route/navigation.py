@@ -410,19 +410,19 @@ class RouteNavigationMixin(_RouteNavigationBase):
                 return state
         return None
 
-    def _ensure_airborne(self, *, allow_takeoff=True):
+    def _ensure_airborne(self):
         # T can put a land-capable mount on the ground. Its HUD explicitly
         # requests a double tap; holding Space here only repeats a ground jump.
         region = (0.81, 0.49, 0.993, 0.76)
         labels = self.lang.cloud_route
         takeoff = labels.matchers_for_all_locales("takeoff")
         altitude = labels.matchers_for_all_locales("altitude")
-        for frame in self.loop(time_out=4.8 if allow_takeoff else 2.4, raise_if_time_out=False):
+        for frame in self.loop(time_out=4.8, raise_if_time_out=False):
             if frame is None:
                 continue
             if self.ocr(*region, frame=frame, match=altitude):
                 return
-            if allow_takeoff and self.ocr(*region, frame=frame, match=takeoff):
+            if self.ocr(*region, frame=frame, match=takeoff):
                 if not self._can_drive():
                     break
                 # The game requires a double tap as one gesture. Recheck the prompt

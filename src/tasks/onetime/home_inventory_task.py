@@ -3,7 +3,6 @@
 from src.core.base_game_task import BaseGameTask
 from src.home.scheduler import TerminalRunner
 from src.icons import Icons
-from src.tasks.account_session import home_session
 
 
 class HomeInventoryTask(BaseGameTask):
@@ -22,8 +21,7 @@ class HomeInventoryTask(BaseGameTask):
     def run(self):
         ctx = vars(self).get("queue_context")
         runner = TerminalRunner(self, ctx.host.home_store) if ctx else TerminalRunner(self)
-        with home_session(self, runner.store):
-            runner.refresh()
+        runner.refresh()
         # A cancelled launch also goes idle. Only a successful run can reopen a plan.
         self.completed_runs += 1
 
@@ -47,8 +45,7 @@ class HomeProductionTask(BaseGameTask):
         store, self.requested_store = self.requested_store, None
         if store is None:
             raise ValueError(self.tr("请从超级队列或家园终端启动。"))
-        with home_session(self, store):
-            self._logged_in = False
-            self.ensure_main()
-            TerminalRunner(self, store).run()
-            self.completed_runs += 1
+        self._logged_in = False
+        self.ensure_main()
+        TerminalRunner(self, store).run()
+        self.completed_runs += 1

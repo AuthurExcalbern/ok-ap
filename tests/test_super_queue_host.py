@@ -1,6 +1,8 @@
 import json
 import time
 import unittest
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -28,9 +30,8 @@ from src.home.terminal import Rule, TerminalStore
 from src.route.default_scheduler import DefaultScheduler, PointResult
 from src.route.navigation import RoutePathBlocked
 from src.super_queue.model import PRODUCTION, Member, Plan, Schedule
-from src.super_queue.scheduler import Defer, Done, Entry, Scheduler, State, Yield
-from src.super_queue.store import RuntimeStore, legacy_plans, load_plan, save_plan
-from src.tasks.account_session import home_session, switching_accounts
+from src.super_queue.scheduler import Defer, Done, Entry, Yield
+from src.super_queue.store import TimingStore, legacy_plans, load_plan, save_plan
 from src.tasks.daily.daily_task_runner import DailyTaskRunner
 from src.tasks.onetime.daily_task import DailyTask
 from src.tasks.onetime.home_daily_task import HomeDailyTask
@@ -38,7 +39,7 @@ from src.tasks.onetime.home_incubate_task import HomeIncubateTask
 from src.tasks.onetime.home_inventory_task import HomeProductionTask
 from src.tasks.onetime.seed_shop_task import SeedShopTask
 from src.tasks.onetime.super_queue_task import SuperQueueTask
-from src.tasks.queue_members import InvalidMember, MemberSession, ReviewRequired, registered
+from src.tasks.queue_members import MemberSession, ReviewRequired, registered
 
 ITEM = next(iter(ITEM_RECIPES))
 
@@ -56,7 +57,8 @@ class Sample(BaseGameTask):
 class QueueFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
-        self.runtime = RuntimeStore(self.root / "runtime.json")
+        self.timing = self.root / "timing.json"
+        self.enterContext(patch("src.super_queue.store.QUEUE_TIMING_FILE", self.timing))
         self.home = TerminalStore(self.root / "home.json")
         self.enterContext(patch.object(accounts, "_STORE_PATH", str(self.root / "accounts.json")))
         self.enterContext(patch.object(accounts, "_LEGACY_STORE_PATH", str(self.root / "legacy.json")))
@@ -69,7 +71,6 @@ class QueueFixture(unittest.TestCase):
         self.executor.trigger_tasks = []
         self.app = SimpleNamespace(tr=str)
         self.host: Any = SuperQueueTask(self.executor, self.app)
-        self.host.runtime = self.runtime
         self.host.sleep = Mock()
         self.host.ensure_main = Mock()
         self.child: Any = Sample(self.executor, self.app)
@@ -80,17 +81,14 @@ class QueueFixture(unittest.TestCase):
 
 
 class HostCase(QueueFixture):
-    def test_standalone_switch_uses_the_same_ledger_and_recovery_lock(self):
+    def test_standalone_switch_only_checks_actual_home_requests(self):
         daily = DailyTask(self.executor, self.app)
         daily.config = {**daily.default_config, "多账户模式": True, "账号列表": "a\na", "生成汇总文件": False}
         daily.login_flow = Mock(return_value=True)
         daily.ensure_main = Mock()
         daily.home_daily.run = Mock()
         daily.screenshot = Mock()
-        with (
-            patch("src.tasks.account_session.RuntimeStore", return_value=self.runtime),
-            patch("src.tasks.account_session.terminal_store", self.home),
-        ):
+        with patch("src.tasks.account_session.terminal_store", self.home):
             with self.home.edit() as state:
                 state.request(ITEM, 1)
             with self.assertRaises(RuntimeError):
@@ -98,16 +96,11 @@ class HostCase(QueueFixture):
             daily.login_flow.assert_not_called()
             with self.home.edit() as state:
                 state.cancel_pending()
-            with self.runtime.claim(), self.assertRaises(BlockingIOError), switching_accounts(daily, None):
-                self.fail("the executor is busy")
             daily.run()
             daily.login_flow.assert_called_once_with("a")
             daily.home_daily.run.assert_called_once()
             self.assertEqual(daily.current_account_id, "")
-            self.assertTrue(self.home.read().account_review)
-            with self.home.edit(allow_review=True) as ledger:
-                ledger.rebind("")
-            self.assertFalse(self.home.read().account_review)
+            self.host._load(Plan())
             self.assertTrue(self.home.read().stale)
 
     def test_selection_checks_both_the_list_and_the_collapsed_account_field(self):
@@ -152,7 +145,7 @@ class HostCase(QueueFixture):
         self.assertEqual(self.host.queue.state.history[PRODUCTION.id].blocked_until, 0)
 
     def test_unowned_nonempty_ledger_never_changes_owner_on_launch(self):
-        for content in ("stock", "pending", "equipment", "rules", "receipt"):
+        for content in ("stock", "pending", "equipment", "rules"):
             with self.subTest(content=content):
                 self.home.path.unlink(missing_ok=True)
                 with self.home.edit() as state:
@@ -164,13 +157,10 @@ class HostCase(QueueFixture):
                         state.request_equipment(50016, 1)
                     elif content == "rules":
                         state.rules[ITEM] = Rule(1, 1)
-                    else:
-                        state.receipts["owner"] = "old-operation"
                 before = self.home.path.read_bytes()
                 with self.assertRaises(ReviewRequired):
                     self.host._load(Plan(account="other"))
                 self.assertEqual(self.home.path.read_bytes(), before)
-                self.assertIsNone(self.runtime.latest())
 
     def test_registering_local_label_cannot_merge_conflicting_ledger_owners(self):
         uid = accounts.resolve_account_id("first", create_if_missing=True)
@@ -227,7 +217,7 @@ class HostCase(QueueFixture):
         self.assertEqual(shop._requested(), ["红茄种子"])
         self.assertEqual(shop.current_account_id, "")
 
-    def test_multi_account_rounds_are_detached_and_fail_closed(self):
+    def test_multi_account_rounds_are_detached_and_do_not_lock_future_launches(self):
         daily = DailyTask(self.executor, self.app)
         self.executor.onetime_tasks.append(daily)
         original = daily.config = {**daily.default_config, "账号列表": "a\nb\nc", "生成汇总文件": False}
@@ -257,15 +247,30 @@ class HostCase(QueueFixture):
         self.assertEqual(seen, [("a", "claim"), ("b", "home"), ("b", "claim")])
         self.assertIs(daily.config, original)
         self.assertEqual((daily.current_user, daily.current_account_id), ("", ""))
-        self.assertTrue(self.home.read().account_review)
         self.assertTrue(self.home.read().stale)
-        self.assertTrue(self.runtime.hold.exists())
-        with self.assertRaises(ReviewRequired):
-            self.host._load(plan)
-        with self.assertRaises(RuntimeError), home_session(daily, self.home):
-            self.fail("must not enter the game")
-        with self.assertRaises(ValueError), self.home.edit():
-            self.fail("must not write while awaiting confirmation")
+        self.host._load(plan)
+        self.assertFalse(self.host.queue.state.runs)
+        with self.home.edit() as ledger:
+            ledger.snapshot({ITEM: 4})
+        self.assertEqual(self.home.read().stock[ITEM], 4)
+
+    def test_multi_account_login_ends_only_the_current_dispatch(self):
+        daily = DailyTask(self.executor, self.app)
+        daily.config = {**daily.default_config, "多账户模式": True}
+        daily.run = Mock(return_value=True)
+        daily.ensure_main = Mock()
+        self.executor.onetime_tasks.append(daily)
+        member = Member("task", "src.tasks.onetime.daily_task.DailyTask")
+        self.host.pending_plan = Plan((member, self.member), production=False)
+        self.host.sleep.side_effect = AssertionError("unexpected second dispatch")
+        self.host.run()
+        daily.run.assert_called_once()
+        self.child.run.assert_not_called()
+        self.host.sleep.side_effect = None
+        self.host.pending_plan = Plan((self.member,), production=False)
+        self.host.trial = True
+        self.host.run()
+        self.child.run.assert_called_once()
 
     def test_materials_backoff_rescans_once_and_sees_acquired_items(self):
         with self.home.edit() as ledger:
@@ -287,7 +292,7 @@ class HostCase(QueueFixture):
         self.assertFalse(self.home.read().pending)
         self.assertFalse(self.home.read().stale)
 
-    def test_blocked_route_never_replays_unconfirmed_point_action(self):
+    def test_blocked_route_respects_disabled_retries_without_leaving_pending_work(self):
         member = Member("route", "demo")
         self.host._load(Plan((member,), production=False))
         actions = []
@@ -310,11 +315,9 @@ class HostCase(QueueFixture):
             store.load.return_value = SimpleNamespace(directory=self.root, runnable=True, points=[1, 2])
             self.host._run_member(q.acquire(member.id, time.time()))
         self.assertEqual(actions, [0])
-        self.assertEqual(q.state.runs[member.id].phase, "review")
-        self.assertIsNone(q.select(time.time() + 300))
-        saved = self.runtime.read()
-        assert saved is not None
-        self.assertTrue(saved.unconfirmed)
+        self.assertFalse(q.state.runs)
+        self.assertEqual(q.state.history[member.id].result, "failed")
+        self.assertIsNone(q.select(time.time()))
 
     def test_hidden_entries_and_unarmed_launch(self):
         names = [n for _, n in config["onetime_tasks"]]
@@ -326,7 +329,7 @@ class HostCase(QueueFixture):
                 task.run()
         self.host.ensure_main.assert_not_called()
 
-    def test_task_config_isolated_and_failure_requires_review(self):
+    def test_task_config_isolated_and_failure_finishes_the_row(self):
         host = self.host
         original = self.child.config
 
@@ -343,30 +346,70 @@ class HostCase(QueueFixture):
         self.assertEqual(original, {"count": 2})
         self.assertNotIn("queue_context", vars(self.child))
         self.child.ensure_main.assert_called_once()
-        self.assertEqual(run.phase, "review")
-        host.queue.resolve(self.member.id, time.time())
-        self.assertIsNone(host.queue.select(time.time()))
-        host.queue.resolve(self.member.id, time.time(), discard=True)
         self.assertFalse(host.queue.state.runs)
+        self.assertEqual(host.queue.state.history[self.member.id].result, "failed")
+        self.assertIsNone(host.queue.select(time.time()))
 
-    def test_unconfirmed_task_stops_duplicate_rows_and_blocks_other_plans(self):
-        other = Member("task", self.member.target)
-        self.host.pending_plan = Plan((self.member, other), production=False)
-        self.child.run.side_effect = RuntimeError("no receipt")
-        self.host.sleep.side_effect = [None, TaskDisabledException()]
-        with self.assertRaises(ReviewRequired):
+    def test_stopping_mid_task_then_launching_same_or_edited_plan_starts_fresh(self):
+        other = Member("task", self.member.target, options={"count": 7})
+        plan = Plan((self.member, other), production=False)
+        seen = []
+
+        def work():
+            seen.append(self.child.config["count"])
+            if len(seen) == 2:
+                raise TaskDisabledException()
+
+        self.child.run.side_effect = work
+        self.host.pending_plan = plan
+        with self.assertRaises(TaskDisabledException):
             self.host.run()
-        self.child.run.assert_called_once()
-        saved = self.runtime.read()
-        assert saved
-        self.assertEqual(saved.intent, "review")
-        self.assertTrue(saved.unconfirmed)
-        with self.assertRaises(RuntimeError):
-            Scheduler(saved).acquire(other.id, time.time())
-        for trial in (False, True):
-            self.host.trial = trial
-            with self.assertRaises(ReviewRequired):
-                self.host._load(Plan((other,), production=False))
+        self.assertFalse(self.host.snapshot.runs)
+        self.assertEqual(self.host.snapshot.history[other.id].result, "stopped")
+        self.assertEqual(self.host.snapshot.events[-1][1:3], [other.id, "stopped"])
+        self.executor.device_manager.config["preferred"] = "other"
+        for next_plan in (plan, Plan((other, self.member), production=False)):
+            self.host.pending_plan = next_plan
+            self.host.trial = True
+            self.host.run()
+        self.assertEqual(seen, [4, 7, 4, 7, 7, 4])
+        self.assertEqual(self.host.snapshot.cycle, 1)
+        self.assertFalse(self.timing.exists())
+
+    def test_timed_occurrence_is_saved_before_the_task_runs_even_if_stopped(self):
+        now = datetime(2026, 12, 15, 8, tzinfo=UTC).timestamp()
+        timed = replace(self.member, schedule=Schedule())
+        plan = Plan((timed,), offset=0, production=False)
+        saved = []
+
+        def interrupt():
+            saved.append(TimingStore(plan).load()[timed.id].last_slot)
+            raise TaskDisabledException()
+
+        self.child.run.side_effect = interrupt
+        self.host.loop = Mock(return_value=[None])
+        self.host.pending_plan = plan
+        with patch("time.time", return_value=now + 1), self.assertRaises(TaskDisabledException):
+            self.host.run()
+        self.assertEqual(saved, [now])
+        self.host._load(plan)
+        self.assertFalse(self.host.queue.state.runs)
+        self.assertIsNone(self.host.queue.select(now + 300))
+        self.assertEqual(self.host.queue.select(now + 86400), timed.id)
+
+    def test_trial_ignores_and_preserves_formal_cooldown(self):
+        member = replace(self.member, cooldown=3600)
+        plan = Plan((member,), production=False)
+        self.host._load(plan)
+        self.host._run_member(self.host.queue.acquire(member.id, time.time()))
+        before = self.timing.read_bytes()
+        self.host.trial = True
+        self.host.pending_plan = plan
+        self.host.run()
+        self.assertEqual(self.child.run.call_count, 2)
+        self.assertEqual(self.timing.read_bytes(), before)
+        self.host._load(plan)
+        self.assertIsNone(self.host.queue.select(time.time()))
 
     def test_stale_stock_must_be_rescanned_before_board_delivery(self):
         with self.home.edit() as state:
@@ -409,10 +452,6 @@ class HostCase(QueueFixture):
                 if submitted < 2:
                     with self.assertRaises(ReviewRequired):
                         self.host._run_member(run)
-                    self.assertTrue(q.state.unconfirmed)
-                    q.recover(time.time())
-                    q.resolve(PRODUCTION.id, time.time(), discard=True)
-                    self.host.persist()
                 else:
                     self.host._run_member(run)
                     self.assertFalse(q.state.runs)
@@ -431,7 +470,6 @@ class HostCase(QueueFixture):
         run = q.acquire(self.member.id, now)
         self.host._run_member(run)
         self.assertEqual(run.entry, Entry.WAKE)
-        self.assertFalse(run.unsafe)
         self.assertIsNone(q.select(now))
         self.host._run_member(q.acquire(self.member.id, now + 65))
         self.child.ensure_main.assert_not_called()
@@ -458,7 +496,7 @@ class HostCase(QueueFixture):
         with self.assertRaises(ValueError):
             Member("order", "-1")
 
-    def test_queue_orders_are_local_and_trial_preserves_state(self):
+    def test_trial_orders_persist_in_the_terminal_without_duplicate_requests(self):
         order = Member("order", str(ITEM))
         self.host._produce = Mock(return_value=Done())
         self.host.pending_plan = Plan((order,))
@@ -467,16 +505,14 @@ class HostCase(QueueFixture):
         self.host._produce.assert_not_called()
         self.host.ensure_main.assert_not_called()
         self.assertEqual(len(self.home.read().pending), 1)
-        self.assertIsNone(self.runtime.read())
         self.host.pending_plan = Plan((order,))
         self.host.sleep.side_effect = TaskDisabledException()
         with self.assertRaises(TaskDisabledException):
             self.host.run()
         self.host._produce.assert_called_once()
-        s = self.runtime.read()
-        assert s
+        s = self.host.snapshot
         self.assertEqual(len(self.home.read().pending), 1)
-        self.assertEqual(s.intent, "stopped")
+        self.assertFalse(s.runs)
         self.assertEqual(s.history[order.id].result, "pending")
 
     def test_real_single_account_daily_resumes_without_repeating_or_resetting_account(self):
@@ -529,16 +565,13 @@ class HostCase(QueueFixture):
         b.assert_called_once()
         self.assertEqual(runner.task_status["success"], ["a", "b"])
 
-    def test_timeout_and_changed_checkpoint_are_not_silently_replayed(self):
+    def test_member_timeout_uses_active_time(self):
         host = self.host
         host.active_time = Mock(return_value=0)
         host._load(Plan((self.member,)))
         q = host.queue
         run = q.acquire(self.member.id, time.time())
         ctx = MemberSession(host, q, run)
-        ctx.verify("a")
-        with self.assertRaises(InvalidMember):
-            ctx.verify("b")
         host.active_time.return_value = 905
         with self.assertRaises(TimeoutError):
             ctx.check()
@@ -584,27 +617,22 @@ class HostCase(QueueFixture):
         self.assertEqual(q.select(time.time()), self.member.id)
         self.host.ensure_main.assert_not_called()
 
-    def test_changed_device_and_unfinished_plan_are_not_overwritten(self):
-        plan = Plan((self.member,))
-        self.host._load(plan)
-        self.host.queue.acquire(self.member.id, time.time())
-        self.host.persist()
-        before = self.runtime.path.read_bytes()
-        with self.assertRaises(ReviewRequired):
-            self.host._load(Plan((self.member,)))
-        self.executor.device_manager.config = {"preferred": "other"}
-        with self.assertRaises(ReviewRequired):
-            self.host._load(plan)
-        self.assertEqual(self.runtime.path.read_bytes(), before)
-
-    def test_recover_confirmed_batch_before_new_timed_work(self):
-        q = Scheduler(State(Plan((self.member,), production=True)))
-        q.acquire(PRODUCTION.id, 10)
-        q.recover(20)
-        q.recover_production(20, 30, ["x"])
-        q.recover_production(25, 30, ["x"])
-        self.assertEqual(q.select(30), PRODUCTION.id)
-        self.assertEqual(q.state.runs[PRODUCTION.id].generation, 1)
+    def test_yielded_or_deferred_member_is_discarded_on_stop(self):
+        for outcome in (Yield({"next": 3}), Defer(time.time() + 3600, {"pos": 7})):
+            with self.subTest(result=outcome):
+                plan = Plan((self.member,), production=False)
+                self.child.run.return_value = outcome
+                self.host.pending_plan = plan
+                self.host.sleep.side_effect = TaskDisabledException()
+                with self.assertRaises(TaskDisabledException):
+                    self.host.run()
+                self.assertFalse(self.host.snapshot.runs)
+                self.host._load(plan)
+                q = self.host.queue
+                fresh = q.acquire(self.member.id, time.time())
+                self.assertEqual(fresh.entry, Entry.START)
+                self.assertEqual(fresh.checkpoint, {})
+                self.assertFalse(fresh.attempts)
 
     def test_route_yields_at_subroute_and_resumes_at_the_next(self):
         route = Member("route", "a")
@@ -626,12 +654,7 @@ class HostCase(QueueFixture):
         self.host.queue_context = MemberSession(self.host, q, q.acquire(route.id, time.time()))
         s.run()
         self.assertEqual([c.args[0] for c in s.go_to_point.call_args_list], [0, 1])
-        self.assertEqual(r.checkpoint, {"next_subroute": 2})
-
-    def test_global_pause_before_initialization_persists_a_hold(self):
-        self.executor.paused = True
-        self.host._load(Plan((self.member,), auto_resume=True, account="a", production=False))
-        self.assertTrue(self.runtime.hold.exists())
+        self.assertEqual(r.checkpoint, {"next_subroute": 1})
 
     def test_paused_or_stopped_cannot_advance_at_boundary(self):
         self.host._load(Plan((self.member,)))
@@ -665,7 +688,6 @@ class HostCase(QueueFixture):
         self.assertEqual([m.target for m in plans[0][1].members], ["a", "b", "a"])
         self.assertEqual(plans, list(legacy_plans(self.root, self.root / "r", self.root / "p")))
         self.assertEqual(before, old.read_bytes())
-        self.assertFalse(self.runtime.path.exists())
 
 
 class GuiCase(QueueFixture):
@@ -687,7 +709,7 @@ class GuiCase(QueueFixture):
         self.app.start_controller = self.controller
         self.enterContext(patch.object(og, "app", self.app))
         self.enterContext(patch.object(og, "executor", self.executor))
-        self.tab = SuperQueueTab(self.runtime, self.root / "plans.json")
+        self.tab = SuperQueueTab(self.root / "plans.json")
         self.tab.executor = self.executor
         self.tab.resize(920, 650)
         self.tab.show()
@@ -722,53 +744,78 @@ class GuiCase(QueueFixture):
         for key, mode in FOOD_PRIORITIES.items():
             self.assertIn("优先高品质食材" if mode == "high" else "优先低品质食材", choices[str(key)])
 
-    def test_failed_trial_requires_review_without_overwriting_normal_run(self):
-        self.runtime.save(State(Plan((self.member,)), device="pc"))
-        before = self.runtime.path.read_bytes()
+    def test_failed_trial_does_not_block_the_next_plan(self):
         self.host.trial = True
-        self.host.pending_plan = Plan((self.member, Member("task", self.member.target)))
-        self.child.run.side_effect = RuntimeError("no receipt")
-        with self.assertRaises(ReviewRequired):
-            self.host.run()
+        self.host.pending_plan = Plan((self.member,), production=False)
+        self.child.run.side_effect = RuntimeError("failed")
+        self.host.run()
         self.child.run.assert_called_once()
-        self.assertTrue(self.runtime.trial_path.exists())
-        self.tab._read()
-        self.assertEqual(self.tab.tabs.current_key(), "active")
-        self.assertTrue(self.tab.discard.isEnabled())
-        for trial in (False, True):
-            with self.assertRaises(ValueError):
-                self.tab._start(trial=trial)
-        with patch("src.gui.super_queue_tab.Dialog.exec", return_value=True):
-            self.tab._resolve(True)
-        self.assertFalse(self.runtime.trial_path.exists())
-        self.assertEqual(self.runtime.path.read_bytes(), before)
-        self.assertEqual(self.tab.preview, self.runtime.read())
+        self.tab._tick()
+        assert self.tab.preview is not None
+        self.assertEqual(self.tab.preview.history[self.member.id].result, "failed")
+        self.assertTrue(self.tab.start.isEnabled())
+        self.assertTrue(self.tab.trial.isEnabled())
+        self.tab.set_plan(Plan((Member("route", "other"),), production=False))
+        for button in (self.tab.start, self.tab.trial):
+            button.click()
+            self.assertEqual(self.host.pending_plan, self.tab.plan)
+            self.assertIsNone(self.tab.preview)
+            self.tab.stop.click()
 
-    def test_crash_during_delivery_focuses_the_uncertain_row_before_auto_resume(self):
-        plan = Plan((self.member,), auto_resume=True, account="a")
-        self.host._load(plan)
-        queue = self.host.queue
-        run = queue.acquire(PRODUCTION.id, time.time())
-        MemberSession(self.host, queue, run).before_action()
-        # No run finally block or recovery pass before the new window reads the receipt.
-        with patch.object(self.tab, "_resume") as resume:
-            self.tab._startup()
-            self.tab._tick()
-            resume.assert_not_called()
-        self.assertEqual(self.tab._key(), PRODUCTION.id)
-        status = self.tab.table.item(1, 5)
-        assert status is not None
-        self.assertEqual(status.text(), "待核对")
-        self.assertTrue(self.tab.discard.isEnabled())
-        self.assertFalse(self.tab.resume.isEnabled())
-        self.assertFalse(self.tab.start.isEnabled())
-        self.assertFalse(self.tab.trial.isEnabled())
-        with patch("src.gui.super_queue_tab.Dialog.exec", return_value=True):
-            self.tab._resolve(True)
-        saved = self.runtime.read()
-        assert saved
-        self.assertFalse(saved.runs)
-        self.assertEqual(saved.intent, "stopped")
+    def test_trial_shows_the_result_without_setting_a_cooldown(self):
+        member = Member("task", self.member.target, cooldown=3600)
+        self.tab.set_plan(Plan((member,), production=False))
+        self.host.pending_plan = self.tab.plan
+        self.host.trial = True
+        self.host.run()
+        self.tab._tick()
+        for page, status in (("active", "已完成"), ("loop", "—")):
+            self.tab.tabs.set_current(page)
+            due = self.tab.table.item(0, 4)
+            result = self.tab.table.item(0, 5)
+            assert due is not None and result is not None
+            self.assertEqual((due.text(), result.text()), ("—", status))
+        self.assertFalse(self.timing.exists())
+
+    def test_editor_previews_next_due_time_from_saved_history(self):
+        now = datetime(2026, 12, 15, 8, tzinfo=UTC).timestamp()
+        timed = replace(self.member, schedule=Schedule())
+        interval = Schedule("interval", "08:00", "2026-12-15", interval=60)
+        cooling = Member("task", self.member.target, schedule=interval, cooldown=610)
+        loop = Member("task", self.member.target, cooldown=600)
+        plan = Plan((timed, cooling, loop), offset=0, production=False)
+        with patch("time.time", return_value=now):
+            self.host._load(plan)
+            for row in plan.members:
+                self.host._run_member(self.host.queue.acquire(row.id, now))
+        with patch("time.time", return_value=now + 300):
+            self.tab.set_plan(plan)
+            for page, index, delay in (("timed", 0, 86400), ("timed", 1, 660), ("loop", 0, 600)):
+                self.tab.tabs.set_current(page)
+                due = self.tab.table.item(index, 4)
+                status = self.tab.table.item(index, 5)
+                assert due is not None and status is not None
+                self.assertEqual(due.text(), time.strftime("%m-%d %H:%M:%S", time.localtime(now + delay)))
+                self.assertIn(time.strftime("%m-%d %H:%M:%S", time.localtime(now)), status.text())
+
+    def test_old_runtime_files_are_ignored_and_untouched(self):
+        from contextlib import chdir
+
+        self.enterContext(chdir(self.root))
+        folder = self.root / "user_data" / "super_queue"
+        folder.mkdir(parents=True)
+        files = ("runtime.json", "runtime.previous.json", "runtime.trial.json", "runtime.hold")
+        for name in files:
+            (folder / name).write_bytes(b"old state")
+        self.tab.set_plan(Plan((self.member,), production=False))
+        self.tab.start.click()
+        self.assertEqual(self.host.pending_plan, self.tab.plan)
+        self.tab.stop.click()
+        self.host.pending_plan = self.tab.plan
+        self.host.trial = True
+        self.host.run()
+        self.child.run.assert_called_once()
+        self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, dict.fromkeys(files, b"old state"))
 
     def test_rebinding_requires_explicit_confirmation_and_a_settled_terminal(self):
         with self.home.edit() as state:
@@ -800,24 +847,6 @@ class GuiCase(QueueFixture):
         self.assertEqual(self.home.read().account, uid)
         self.assertFalse(self.home.read().saved_rules)
         self.assertEqual(self.home.read().rules, {ITEM: Rule(5, 10)})
-        self.assertTrue(self.runtime.hold.exists())
-
-    def test_auto_resume_requires_running_intent_matching_device_and_no_hold(self):
-        plan = Plan((self.member,), auto_resume=True, account="a")
-        with patch.object(self.tab, "_resume") as resume:
-            for device, intent, hold in (
-                ("pc", "stopped", False),
-                ("pc", "paused", False),
-                ("other", "running", False),
-                ("pc", "running", True),
-                ("pc", "running", False),
-            ):
-                self.runtime.save(State(plan, device=device, intent=intent))
-                if hold:
-                    self.runtime.hold.touch()
-                self.tab._startup()
-                self.runtime.hold.unlink(missing_ok=True)
-            resume.assert_called_once()
 
     def test_cancel_editor_then_launch_queue(self):
         from ok.ui.qt.tasks.tasks_page import stop_task
@@ -972,7 +1001,10 @@ class GuiCase(QueueFixture):
     def test_production_defaults_on_but_respects_saved_opt_out_and_trial(self):
         self.assertTrue(self.tab.plan.production)
         self.tab.trial.click()
-        self.assertFalse(self.host.pending_plan.production)
+        self.host._load(self.host.pending_plan)
+        trial = self.host.queue.state.plan
+        self.assertFalse(trial.production)
+        self.assertEqual(trial.members, self.tab.plan.members[:2])
         self.tab.stop.click()
         self.assertTrue(self.tab.plan.production)
         save_plan("manual", Plan(production=False), self.tab.plans)

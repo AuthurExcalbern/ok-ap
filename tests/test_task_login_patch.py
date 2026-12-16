@@ -3,7 +3,6 @@ import threading
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -20,7 +19,6 @@ from src.core.base_game_task import BaseGameTask
 from src.data.page import page_claim_popup, page_home, page_login, page_main, page_small_month_card
 from src.patches import startup_patches, task_login_patch
 from src.super_queue.model import Member, Plan
-from src.super_queue.store import RuntimeStore
 from src.tasks.daily.daily_feature import DailyFeature
 from src.tasks.onetime.claim_daily_task import ClaimDailyTask
 from src.tasks.onetime.commission_daily_task import CommissionDailyTask
@@ -329,7 +327,7 @@ class TestTaskLoginPatch(unittest.TestCase):
         seen_logged_in = []
         ensure_timeouts = []
 
-        self.enterContext(patch("src.tasks.daily.account_mixin.switching_accounts"))
+        self.enterContext(patch("src.tasks.daily.account_mixin.prepare_account_switch"))
 
         def fake_login_flow(username):
             seen_logged_in.append((username, task._logged_in))
@@ -443,23 +441,20 @@ class TestTaskLoginPatch(unittest.TestCase):
         self.assertTrue(controller.do_start(task))
         return ex
 
-    def test_run_bar_pause_blocks_queue_auto_resume_until_executor_restarts(self):
+    def test_run_bar_pause_keeps_the_same_live_queue(self):
         ex = _make_executor()
         host = self._build_task(SuperQueueTask, ex)
-        host.runtime = RuntimeStore(Path(self.enterContext(TemporaryDirectory())) / "runtime.json")
         ex.current_task = host
         ex.onetime_tasks = [host]
         host._enabled = True
-        ex.device_manager.config = {"preferred": "pc"}
-        host._load(Plan((Member("route", "demo"),), production=False, auto_resume=True, account="a"))
+        member = Member("route", "demo")
+        host._load(Plan((member,), production=False))
+        run = host.queue.acquire(member.id, 10)
         ex.pause()
-        self.assertTrue(host.runtime.hold.exists())
+        self.assertTrue(ex.paused)
         ex.start()
-        self.assertFalse(host.runtime.hold.exists())
-        ex.pause()
-        host._paused = True
-        ex.start()
-        self.assertTrue(host.runtime.hold.exists())
+        self.assertFalse(ex.paused)
+        self.assertIs(host.queue.state.runs[member.id], run)
 
     def test_game_launch_cannot_drain_a_conflicting_request_into_the_queue(self):
         ex = _make_executor(paused=True)

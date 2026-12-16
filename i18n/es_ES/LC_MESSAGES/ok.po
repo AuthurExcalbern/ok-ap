@@ -1415,14 +1415,6 @@ msgid "运行巡游"
 msgstr "Iniciar patrulla"
 
 #: src/gui/patrol_tab.py
-msgid "继续巡游"
-msgstr "Reanudar patrulla"
-
-#: src/gui/patrol_tab.py
-msgid "从头开始"
-msgstr "Empezar de nuevo"
-
-#: src/gui/patrol_tab.py
 msgid "停止巡游"
 msgstr "Detener patrulla"
 
@@ -2856,9 +2848,6 @@ msgstr "Próxima ejecución"
 msgid "串流恢复次数已耗尽。"
 msgstr "Se agotaron los intentos de recuperar la transmisión."
 
-msgid "仅在固定账号和设备上异常退出后自动续跑"
-msgstr "Reanudar tras un fallo solo con esta cuenta y dispositivo fijos"
-
 msgid "仅运行所选路线一次。多路线和循环请在「超级队列」中设置。"
 msgstr "Ejecuta la ruta una vez. Usa la Supercola para varias rutas y bucles."
 
@@ -2892,10 +2881,8 @@ msgstr "Fabricar"
 msgid "参数覆盖（JSON）"
 msgstr "Ajustes (JSON)"
 
-msgid "只写需要覆盖的参数。支持检查点的任务可在安全位置让位。"
-msgstr ""
-"Indica solo los ajustes que quieras cambiar. Las tareas con puntos de "
-"control pueden ceder el turno en un lugar seguro."
+msgid "只写需要覆盖的参数。"
+msgstr "Indica solo los ajustes que quieras cambiar."
 
 msgid "只读导入，原配置不会更改。"
 msgstr "Importación de solo lectura. Se conserva la configuración original."
@@ -2967,9 +2954,6 @@ msgstr "Bucle"
 msgid "循环队列"
 msgstr "Cola cíclica"
 
-msgid "恢复上次运行"
-msgstr "Reanudar anterior"
-
 msgid "成员"
 msgstr "Miembro"
 
@@ -3028,9 +3012,6 @@ msgstr "Añadir miembro"
 msgid "目标"
 msgstr "Objetivo"
 
-msgid "目标或参数已变化，请核对检查点。"
-msgstr "El objetivo o los ajustes cambiaron. Revisa el punto de control."
-
 msgid "确认下单"
 msgstr "Confirmar pedido"
 
@@ -3049,26 +3030,14 @@ msgstr "Tipo"
 msgid "终端下单"
 msgstr "Pedido de terminal"
 
-msgid "结束该次执行"
-msgstr "Finalizar esta ejecución"
-
 msgid "继续"
 msgstr "Continuar"
 
 msgid "编辑成员"
 msgstr "Editar miembro"
 
-msgid "自动续跑需要填写固定账号标识。"
-msgstr "Indica una cuenta fija para reanudar automáticamente."
-
-msgid "解除隔离"
-msgstr "Quitar aislamiento"
-
 msgid "触发方式"
 msgstr "Activación"
-
-msgid "设备已变化，请先核对上次运行。"
-msgstr "El dispositivo cambió. Revisa la ejecución anterior."
 
 msgid "试跑一轮"
 msgstr "Probar un ciclo"
@@ -3078,14 +3047,6 @@ msgstr "Detalles"
 
 msgid "请从超级队列或家园终端启动。"
 msgstr "Inicia desde la Supercola o la terminal del hogar."
-
-msgid "请先恢复或结束上次运行的待办。"
-msgstr "Reanuda o finaliza las tareas pendientes de la ejecución anterior."
-
-msgid "请先核对游戏结果。仅结束这次执行，后续循环仍会再次运行。"
-msgstr ""
-"Comprueba el resultado en el juego. Solo finaliza esta ejecución. El miembro"
-" podrá repetirse en otros ciclos."
 
 msgid "请先添加并启用成员。"
 msgstr "Primero añade y activa un miembro."
@@ -3105,19 +3066,20 @@ msgstr "Usar zona horaria del sistema"
 msgid "跳过当前"
 msgstr "Omitir actual"
 
-msgid "运行与恢复"
-msgstr "Ejecución y recuperación"
+msgid "运行状态"
+msgstr "Estado de ejecución"
 
 msgid "运行中"
 msgstr "En ejecución"
 
-msgid "运行中编辑的方案下次生效。请确认设备与账号一致，切换账号后需要重新核对。"
-msgstr ""
-"Los cambios se aplican al próximo inicio. Comprueba el dispositivo y la "
-"cuenta. Vuelve a verificarlos al cambiar de cuenta."
+msgid "重新启动会保留定时记录和冷却时间。运行中编辑的方案下次启动时生效。"
+msgstr "Al reiniciar se conservan el historial de tareas programadas y los tiempos de espera. Los cambios del plan se aplican en el próximo inicio."
 
-msgid "运行快照与编辑方案不同"
-msgstr "El plan en ejecución difiere del borrador"
+msgid "上次开始 {time}"
+msgstr "Último inicio {time}"
+
+msgid "当前方案已修改，下次启动时生效。"
+msgstr "Los cambios del plan se aplicarán en la próxima ejecución."
 
 msgid "运行记录已变化，请重新核对。"
 msgstr "El historial cambió. Revísalo de nuevo."
@@ -3151,11 +3113,6 @@ msgstr "Revisión prevista de la mochila a las {time}"
 
 msgid "已到期，等待安全位置。"
 msgstr "Ya es la hora. Esperando un punto seguro."
-
-msgid "操作结果未确认，请先在「运行与恢复」中核对并结束该次执行。"
-msgstr ""
-"No se ha confirmado la última acción. Revisa el resultado en «Ejecución y "
-"recuperación» y elige «Finalizar esta ejecución»."
 
 msgid "已跳过无效的旧配置或空行：{items}"
 msgstr "Se omitieron ajustes antiguos no válidos o filas vacías: {items}"
@@ -3930,11 +3887,6 @@ msgstr "No se pudo confirmar si se inició el último lote. Comprueba la cola de
 
 msgid "已核对"
 msgstr "Ya lo comprobé"
-
-msgid "请在超级队列的队列设置中确认账号并重新绑定家园终端。"
-msgstr ""
-"Confirma la cuenta y vuelve a vincular el terminal del hogar en los ajustes "
-"de la supercola."
 
 msgid "未能确认切换账号，已停止日常任务。"
 msgstr ""

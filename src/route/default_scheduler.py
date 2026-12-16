@@ -64,10 +64,6 @@ class DefaultScheduler(BaseScheduler):
                         moving_segment = index
                         self.go_to_point(index, rejoin=action is PointResult.REJOIN)
                         moving_segment = None
-                        if ctx and not self.retry_blocked and type(self).on_point is not DefaultScheduler.on_point:
-                            # No point-level receipt exists. A crash or a later obstruction
-                            # must not replay this hook before the next subroute boundary.
-                            ctx.before_action()
                         action = self.on_point(index, 1)
                         if ctx:
                             ctx.progress()

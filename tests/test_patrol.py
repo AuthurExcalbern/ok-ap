@@ -745,9 +745,8 @@ class PatrolTest(unittest.TestCase):
                 task._set_mounted.assert_not_called()
                 self.assertFalse(self.held)
 
-    def interrupted_task(self, plan, *, copies=1, failure=TaskDisabledException):
+    def interrupted_task(self, plan, *, failure=TaskDisabledException):
         task = self.flight().task
-        task.single_route_key = task.interrupted = None
         task.single_route_key = plan.directory.name
         task.single_kind = "patrol"
         task.run_patrol = SuperQueueTask.run_patrol.__get__(task)
@@ -757,7 +756,7 @@ class PatrolTest(unittest.TestCase):
         follow = task._follow_line.side_effect
 
         def stop_on_last_leg(locator, poses, keys, flight, **kwargs):
-            if task._follow_line.call_count >= copies * len(plan.points):
+            if task._follow_line.call_count >= len(plan.points):
                 keys.set("w")
                 raise failure("interrupted")
             follow(locator, poses, keys, flight, **kwargs)
@@ -769,7 +768,6 @@ class PatrolTest(unittest.TestCase):
         self.assertEqual(task.progress.completed, set(range(len(plan.points) - 1)))
         self.assertEqual(task.progress.state, "stopped" if failure is TaskDisabledException else "failed")
         task._follow_line.side_effect = follow
-        task.get_player_position.return_value = SimpleNamespace(area_id=200000, x=self.position[0], z=self.position[1])
         task.reset_mock()
         self.presses.clear()
         return task
@@ -787,12 +785,10 @@ class PatrolTest(unittest.TestCase):
         queue.apply(queue.acquire(PRODUCTION.id, 0), Defer(5, {}), 0)
         run = queue.acquire(member.id, 1)
         task.queue_context = session = MemberSession(task, queue, run)
-        saved = []
-        task.persist.side_effect = lambda: saved.append(run.checkpoint["completed"])
         with patch("src.tasks.queue_members.time") as clock:
             clock.time.return_value = 6
             scheduler.execute()
-        self.assertEqual(saved, [[0], [0, 1]])
+        self.assertEqual(task.progress.completed, {0, 1})
         self.assertEqual(task.progress.state, "yielded")
         assert isinstance(session.result, Yield)
         queue.apply(run, session.result, 6)
@@ -802,14 +798,13 @@ class PatrolTest(unittest.TestCase):
 
         resumed = PatrolScheduler(task, plan)
         resumed.detect = lambda frame: ()
-        resumed.resume_from(task.progress)
         task.queue_context = MemberSession(task, queue, queue.acquire(member.id, 7))
         self.position = plan.origin
         resumed.execute()
         self.assertEqual(task.progress.state, "completed")
         self.assertEqual(task.teleport_to.call_count, 2)
         self.assertEqual(task._follow_line.call_count, 4)
-        self.assertEqual(saved[-1], [0, 1, 2, 3])
+        self.assertEqual(task.progress.completed, {0, 1, 2, 3})
 
     def test_manual_skip_still_stops_after_a_patrol_point(self):
         scheduler = self.flight()
@@ -820,56 +815,25 @@ class PatrolTest(unittest.TestCase):
         task.queue_context = MemberSession(task, queue, run)
         task.skip_id = run.id
         scheduler.execute()
-        self.assertEqual(run.checkpoint["completed"], [0])
+        self.assertEqual(task.progress.completed, {0})
         task._follow_line.assert_called_once()
 
-    def test_resume_same_queue_occurrence_in_place_and_clear_after_success(self):
-        task = self.interrupted_task(self.plan, copies=1, failure=RoutePathBlocked)
-        previous_report = task.progress.report
-        SuperQueueTask._single(task, task.single_route_key)
-        task.teleport_to.assert_not_called()
-        task._ensure_airborne.assert_called_once_with(allow_takeoff=False)
-        task._follow_line.assert_called_once()
-        task.arrived.assert_called_once_with(1, self.plan.points[1])
-        self.assertEqual(self.presses, ["w", "ctrl"])
-        self.assertIsNone(task.interrupted)
-        doc = json.loads((task.progress.report / "report.json").read_bytes())
-        self.assertEqual(doc["resumed_from"], previous_report.name)
-        self.assertEqual(doc["completed_segments"], [1, 2])
-        self.assertEqual(json.loads((previous_report / "report.json").read_bytes())["status"], "failed")
-        SuperQueueTask._single(task, task.single_route_key)
-        self.assertEqual(task.teleport_to.call_count, 1)
-
-    def test_moved_player_rebuilds_only_the_interrupted_subroute_without_repeating_actions(self):
+    def test_stopped_or_failed_patrol_always_restarts_from_first_subroute(self):
         key = self.plan.directory.name
-        merged = self.store.merge("Two", [key, key])
-        task = self.interrupted_task(merged)
-        task.get_player_position.return_value = SimpleNamespace(area_id=100000)
-        self.position = self.plan.origin
-        SuperQueueTask._single(task, task.single_route_key)
-        task.teleport_to.assert_called_once()
-        self.assertEqual(task._follow_line.call_count, 2)
-        self.assertEqual(self.presses, ["space", "w", "space", "w", "ctrl"])
-        task.arrived.assert_called_once_with(3, merged.points[3])
-        self.assertEqual(task.progress.completed, {0, 1, 2, 3})
-
-    def test_resume_allows_a_short_glide_only_along_the_unfinished_leg(self):
-        scheduler = self.flight()
-        scheduler.plan = replace(self.plan, points=(PatrolPoint(self.x + 40, self.z),))
-        expected = self.position
-        for dx, dz, accepted in ((7, 0, True), (18, 3, True), (25, 0, False), (-12, 0, False), (12, 9, False)):
-            with self.subTest(dx=dx, dz=dz):
-                self.position = self.x + dx, self.z + dz
-                scheduler.task.get_player_position.return_value = SimpleNamespace(
-                    area_id=200000, x=self.position[0], z=self.position[1]
-                )
-                self.assertEqual(
-                    scheduler._rejoin_position(scheduler.plan.subroutes[0], expected),
-                    self.position if accepted else None,
-                )
-        scheduler.plan = self.plan
-        self.assertFalse(scheduler._near_interrupted_leg((self.x + 10, self.z), (self.x + 27, self.z)))
-        self.assertFalse(self.presses)
+        plan = self.store.merge("Two", [key, key])
+        for failure in (TaskDisabledException, RoutePathBlocked):
+            with self.subTest(failure=failure):
+                task = self.interrupted_task(plan, failure=failure)
+                previous_report = task.progress.report
+                self.position = plan.origin
+                SuperQueueTask._single(task, task.single_route_key)
+                task.get_player_position.assert_not_called()
+                self.assertEqual(task.teleport_to.call_count, 2)
+                self.assertEqual(task.arrived.call_args_list, [call(i, p) for i, p in enumerate(plan.points)])
+                self.assertNotEqual(previous_report, task.progress.report)
+                doc = json.loads((task.progress.report / "report.json").read_bytes())
+                self.assertNotIn("resumed_from", doc)
+                self.assertEqual(doc["completed_segments"], [1, 2, 3, 4])
 
     def test_edited_patrol_cannot_reuse_an_old_interruption(self):
         task = self.interrupted_task(self.plan)
@@ -879,9 +843,8 @@ class PatrolTest(unittest.TestCase):
         task.get_player_position.assert_not_called()
         task.teleport_to.assert_called_once()
         self.assertEqual(task.arrived.call_args_list, [call(i, p) for i, p in enumerate(edited.points)])
-        self.assertIsNone(task.progress.resumed_from)
 
-    def test_editor_offers_resume_or_fresh_start_for_the_interrupted_patrol(self):
+    def test_editor_runs_a_new_patrol_after_stop(self):
         app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
         task = self.interrupted_task(self.plan)
         task.enabled = False
@@ -892,20 +855,15 @@ class PatrolTest(unittest.TestCase):
         tab.executor.get_task_by_class.return_value = task
         tab.show()
         app.processEvents()
-        self.assertEqual(tab.run_button.text(), "继续巡游")
-        self.assertTrue(tab.restart.isVisible())
+        self.assertEqual(tab.run_button.text(), "运行巡游")
         with patch("src.gui.patrol_tab.start_single_route") as start:
             tab.run_button.click()
-            self.assertIsNotNone(task.interrupted)
-            tab.restart.click()
-            self.assertIsNone(task.interrupted)
-            self.assertEqual(start.call_args_list, [call(task, tab, self.plan.directory.name, kind="patrol")] * 2)
-            self.assertEqual(tab.run_button.text(), "运行巡游")
-            self.assertFalse(tab.restart.isVisible())
+            start.assert_called_once_with(task, tab, self.plan.directory.name, kind="patrol")
+            self.assertIsNone(task.progress)
 
     def test_editor_waits_for_the_patrol_report_before_allowing_a_new_run(self):
         app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
-        task = SimpleNamespace(enabled=False, running=True, single_kind="patrol", progress=None, interrupted=None)
+        task = SimpleNamespace(enabled=False, running=True, single_kind="patrol", progress=None)
         tab = PatrolTab(self.store)
         self.addCleanup(tab.close)
         tab.executor = Mock(current_task=None, current_job=None, exclusive_owner=None, onetime_tasks=[task])

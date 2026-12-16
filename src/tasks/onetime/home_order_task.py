@@ -4,7 +4,6 @@ from src.home.orders.board import OrderBoard
 from src.home.scheduler import TerminalRunner
 from src.home.terminal import terminal_store
 from src.icons import Icons
-from src.tasks.account_session import home_session
 
 
 class HomeOrderTask(BaseGameTask):
@@ -23,10 +22,10 @@ class HomeOrderTask(BaseGameTask):
     def run(self):
         ctx = vars(self).get("queue_context")
         store = ctx.host.home_store if ctx else terminal_store
-        with home_session(self, store) as ledger:
-            if ledger.running or ledger.uncertain:
-                raise RuntimeError(self.tr("有批次尚未核实入包，请检查游戏后更新库存。"))
-            _process_orders(self, store)
+        ledger = store.read()
+        if ledger.running or ledger.uncertain:
+            raise RuntimeError(self.tr("有批次尚未核实入包，请检查游戏后更新库存。"))
+        _process_orders(self, store)
 
 
 def _process_orders(task, store):
