@@ -7,6 +7,7 @@ from typing import Literal, TypedDict, overload
 import numpy as np
 from ok import BaseTask, CannotFindException, TaskDisabledException, TriggerTask, WaitFailedException
 
+from src.account.override_mixin import AccountOverrideMixin
 from src.config import config as app_config
 from src.core.base_mixin.framework_override_mixin import FrameworkOverrideMixin
 from src.core.base_mixin.map_mixin import MapMixin
@@ -67,7 +68,7 @@ def _round_ratio(value):
         return value
 
 
-class BaseGameTask(RuntimeMixin, UIMixin, MapMixin, FrameworkOverrideMixin, BaseTask):
+class BaseGameTask(AccountOverrideMixin, RuntimeMixin, UIMixin, MapMixin, FrameworkOverrideMixin, BaseTask):
     """游戏自动化任务基类，提供通用的交互和识别功能。
 
     新项目从本类派生一次性任务；触发式任务继承
@@ -75,9 +76,9 @@ class BaseGameTask(RuntimeMixin, UIMixin, MapMixin, FrameworkOverrideMixin, Base
     """
 
     previous_trigger_config: str | None = None
+    support_multi_account = False
     ensure_main_on_start: bool = True
     start_ensure_main_timeout: float = 90.0
-    config: dict[str, TaskConfigValue]
     default_config: dict[str, TaskConfigValue]
     config_type: dict[str, ConfigTypeSpec]
 
@@ -99,8 +100,6 @@ class BaseGameTask(RuntimeMixin, UIMixin, MapMixin, FrameworkOverrideMixin, Base
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.current_user = ""  # 记录当前用户
-        self.support_multi_account = False  # 是否支持多账号执行逻辑
         self.default_config_group = {}  # 配置项分组信息，格式为 { "分组名称": ["配置项1", "配置项2"] }
         self.box = ScreenPosition(self)  # 屏幕位置辅助对象，提供top/bottom/left/right等边界
 
@@ -152,6 +151,8 @@ class BaseGameTask(RuntimeMixin, UIMixin, MapMixin, FrameworkOverrideMixin, Base
 
         deadline = self.active_time() + timeout
         while True:
+            if session := vars(self).get("queue_context"):
+                session.check()
             remaining = deadline - self.active_time()
             if remaining <= 0:
                 return True
@@ -684,6 +685,8 @@ class BaseGameTask(RuntimeMixin, UIMixin, MapMixin, FrameworkOverrideMixin, Base
         """
         start_time = self.active_time()
         while self.active_time() - start_time < time_out:
+            if session := vars(self).get("queue_context"):
+                session.check()
             if yield_frame:
                 yield self.next_frame()
             else:
