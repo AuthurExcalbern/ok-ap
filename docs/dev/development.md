@@ -1649,10 +1649,30 @@ uv run python main_debug.py    # Debug（更多日志、overlay、热重载）
 - 发布工作流按提交锁定 `pyappify-action v1.1.12`，`version` 指定启动器 `v2.0.1`，
   `app_version` 指定本次应用的 tag。Python 客户端由 `pyproject.toml` 和 `uv.lock`
   锁定为 `pyappify[standalone]==1.0.29`。升级时一起检查这三处版本。
-  China 和 Global 安装版分别从 CNB 和 GitHub 的 Git 仓库更新。
-  自带运行环境的 7z 免安装版通过 `ok-ap.exe` 或 `ok-ap.cmd` 直接启动，按整包更新。
-  两个入口都不设置 `PYAPPIFY_VERSION`。`main.py` 用框架的 `is_portable_install`
-  识别免安装版，避免套用源码开发环境的设置。发布前校验压缩包完整性、两个入口和免安装标记。
+
+- 每个地区发布四个文件。传统 Git 安装包保留原文件名。
+  China 和 Global 的 Git 安装版分别通过 CNB 和 GitHub 更新。
+  `package_update: true` 生成的 `*-http-update.exe` 和 `*-full-*.zip`
+  共用各自地区的 `pyappify-package.json` 清单，支持应用内增量更新。
+  GitHub Releases 必须保留 Action 生成的完整 ZIP 文件名和不带版本号的 `*-update.json`。
+  更新器可通过 HTTP Range 从 ZIP 读取发生变化的文件，必要时回退到全量下载。
+  构建任务检查索引与 ZIP 的版本、地区、文件名、大小和 SHA-256，校验 ZIP 的启动入口、
+  更新脚本和清单。发布任务下载构建产物后再次核对全部文件的 SHA-256。
+
+- `pyappify.yml` 的 `profiles[].update.sources` 控制 HTTP 更新源。
+  China 支持 Mirror 酱和 GitHub，无 CDK 时可从 GitHub 下载。Global 只访问 GitHub。
+  `mirrorchyan_release.yml` 参照
+  [ok-ww 的上传工作流](https://github.com/ok-oldking/ok-wuthering-waves/blob/512112b7ca407f408ad379e3d9eaef0ea0d9d929/.github/workflows/mirrorchyan_uploading.yml)
+  向 `OK-AzurPromilia` 上传两份 China 资源。应用请求完整 ZIP 时不传 `os` 和 `arch`，
+  网页安装包使用 `os=win`、`arch=x64`。首次切换时请与 Mirror 酱确认同一 RID 的两种资源映射，
+  将网页的 Windows x64 下载指向 `stable-win-x64`。
+  原 `stable-any-any` 通道将由 EXE 改为 ZIP。
+  上传沿用仓库密钥 `MirrorChyanUploadToken`。
+
+- `main.py` 通过 `pyappify.is_package_install()` 识别 HTTP 安装版和可更新的免安装版。
+  从 CMD 启动时，若根目录缺少 EXE，客户端会校验清单中记录的启动器再恢复。
+  切换更新方式时请安装到独立目录，保留原有 `configs/` 和 `user_data/`，
+  避免在 Git 工作区覆盖解压。
 
 - 发版串行执行，使用 `queue: max` 保留最多 100 个等待任务，后来的 tag 不会替换已有的排队任务。
 

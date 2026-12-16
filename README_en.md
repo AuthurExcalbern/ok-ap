@@ -107,16 +107,22 @@ diagnostic screenshots in `screenshots/` at the installation root.
 Installers and portable archives are available on
 [GitHub Releases](https://github.com/longer-sausage/ok-ap/releases).
 
-- **Mainland China**: Recommended to download `ok-ap-win32-China-setup-*.exe`
-  (bundled runtime environment, uses domestic mirror for faster
-  and more stable updates).
-- **Global**: Recommended to download `ok-ap-win32-Global-setup-*.exe` (bundled
-  runtime environment, uses GitHub update source).
-- **Portable**: Choose `ok-ap-win32-China-portable-*.7z` in mainland China
-  or `ok-ap-win32-Global-portable-*.7z` elsewhere. Both include Python and
-  dependencies. Extract the entire archive and run `ok-ap\ok-ap.exe` or
-  `ok-ap\ok-ap.cmd`. Download a new archive to update the portable version.
-  Choose the installer for in-app updates.
+For a new installation, use the **HTTP installer**. It includes Python and
+dependencies and supports incremental updates in the app.
+
+| Region | Recommended installer | Update sources |
+| --- | --- | --- |
+| Mainland China | `ok-ap-win32-China-setup-*-http-update.exe` | MirrorChyan with a CDK, or GitHub |
+| Other regions | `ok-ap-win32-Global-setup-*-http-update.exe` | GitHub |
+
+For a portable copy, extract the entire `*-full-*.zip` for your region.
+Run `ok-ap\ok-ap.exe` or `ok-ap\ok-ap.cmd`. The portable version supports
+in-app updates. You can also close the app and run
+`ok-ap\ok-ap-updater.cmd`. The updater fetches `*-update.json` automatically.
+
+Existing Git installations continue to update from CNB (China) or GitHub
+(Global). To switch, back up `configs/` and `user_data/`, then install the
+`-http-update.exe` edition separately or extract a new archive into a fresh folder.
 
 > 💡 **Note**: Windows Defender may block the installer on first run — click
 > "More info" and select "Run anyway".

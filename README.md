@@ -85,13 +85,20 @@ Python 代码，安装后需查看源码并逐版本确认信任。[工坊使用
 
 最新安装包和免安装包均可从 [GitHub Releases](https://github.com/longer-sausage/ok-ap/releases) 下载。
 
-- **中国大陆**：推荐下载 `ok-ap-win32-China-setup-*.exe`（安装包自带运行环境，更新源为国内节点，国内下载与更新更稳定）。
-- **海外地区**：推荐下载
-  `ok-ap-win32-Global-setup-*.exe`（安装包自带运行环境，更新源为 GitHub）。
-- **免安装版**：在中国大陆选 `ok-ap-win32-China-portable-*.7z`，其他地区选
-  `ok-ap-win32-Global-portable-*.7z`。两版均自带 Python 和依赖，完整解压后双击
-  `ok-ap\ok-ap.exe` 即可启动，也可继续使用 `ok-ap\ok-ap.cmd`。
-  免安装版需下载新版压缩包更新。希望在应用内更新时请选择安装版。
+首次安装推荐 **HTTP 更新版**。安装包自带 Python 和依赖，可在应用内增量更新。
+
+| 地区 | 推荐安装包 | 更新来源 |
+| --- | --- | --- |
+| 中国大陆 | `ok-ap-win32-China-setup-*-http-update.exe` | 有 CDK 可选 Mirror 酱加速，也可直接使用 GitHub |
+| 其他地区 | `ok-ap-win32-Global-setup-*-http-update.exe` | GitHub |
+
+选择免安装版时，下载对应地区的 `*-full-*.zip`，完整解压后运行
+`ok-ap\ok-ap.exe` 或 `ok-ap\ok-ap.cmd`。免安装版支持应用内更新，也可在退出应用后
+运行 `ok-ap\ok-ap-updater.cmd`。更新器会自动读取 `*-update.json`。
+
+原 Git 安装版仍通过 CNB（China）或 GitHub（Global）更新。要切换到 HTTP 更新，
+请另行安装带 `-http-update.exe` 后缀的版本，或将新版免安装包解压到新目录。
+切换前请备份 `configs/` 和 `user_data/`。
 
 > 💡 **提示**：安装包首次运行若被 Windows Defender 拦截，点击「更多信息」并选择「仍要运行」即可。
 

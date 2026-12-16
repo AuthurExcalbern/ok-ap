@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import unittest
 from pathlib import Path
@@ -512,11 +514,52 @@ class TestFrameworkIntegration(unittest.TestCase):
         with (
             patch.object(os, "environ", os.environ.copy()),
             patch("pyappify.pyappify_version", "2.0.1"),
+            patch("pyappify.is_package_install", return_value=False),
+            patch("pyappify.install_portable_launcher") as restore,
             patch.object(app_main, "create_basic_options") as options,
             patch.object(app_main, "WindowChoiceApp") as app,
         ):
             os.environ.pop("OK_DISABLE_PYAPPIFY", None)
             app_main.main()
             self.assertNotIn("OK_DISABLE_PYAPPIFY", os.environ)
+            restore.assert_not_called()
             options.assert_not_called()
             app.return_value.start.assert_called_once_with()
+
+    def test_http_package_enables_updates_and_restores_only_verified_launcher(self):
+        import main as app_main
+
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(os, "environ", os.environ.copy()),
+            patch("pyappify.pyappify_version", None),
+            patch.object(app_main, "create_basic_options") as options,
+            patch.object(app_main, "WindowChoiceApp") as app,
+        ):
+            root = Path(folder)
+            app_dir = root / "data/apps/ok-ap"
+            app_dir.mkdir(parents=True)
+            (root / "ok-ap.cmd").touch()
+            launcher = b"test launcher"
+            manifest = {
+                "app": "ok-ap",
+                "platform": "win32",
+                "files": {"pyappify-launcher.exe": {"sha256": hashlib.sha256(launcher).hexdigest()}},
+            }
+            (app_dir / "pyappify-package.json").write_text(json.dumps(manifest), encoding="utf-8")
+            os.environ["PYAPPIFY_PACKAGE_DIR"] = str(app_dir)
+            os.environ.pop("OK_DISABLE_PYAPPIFY", None)
+
+            bundled = app_dir / "pyappify-launcher.exe"
+            bundled.write_bytes(b"damaged")
+            with self.assertLogs(level="WARNING"):
+                app_main.main()
+            self.assertFalse((root / "ok-ap.exe").exists())
+            app.return_value.start.assert_called_once_with()
+
+            bundled.write_bytes(launcher)
+            app_main.main()
+            self.assertEqual((root / "ok-ap.exe").read_bytes(), launcher)
+            self.assertNotIn("OK_DISABLE_PYAPPIFY", os.environ)
+            options.assert_not_called()
+            self.assertEqual(app.return_value.start.call_count, 2)

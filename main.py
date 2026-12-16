@@ -1,3 +1,4 @@
+import logging
 import os
 
 from ok.util.GlobalConfig import (
@@ -25,8 +26,14 @@ def main(*, debug=False, cloud_profile=None):
     if debug:
         launch_config["debug"] = True
 
-    # The 7z snapshot and source tree have no bundled updater. Keep both free of shortcut and update hooks.
-    if not pyappify.pyappify_version and not pyappify.is_package_install():
+    if pyappify.is_package_install():
+        # A CMD-only update can put the verified launcher inside data/apps/ok-ap.
+        try:
+            pyappify.install_portable_launcher()
+        except (OSError, RuntimeError, ValueError) as error:
+            logging.warning("Could not restore ok-ap.exe. The CMD entry point is still available. %s", error)
+    elif not pyappify.pyappify_version:
+        # Source checkouts and legacy snapshots have no updater.
         os.environ.setdefault("OK_DISABLE_PYAPPIFY", "1")
 
     # PyAppify 2 direct EXE and CMD launches use the archive marker instead of PYAPPIFY_VERSION.
