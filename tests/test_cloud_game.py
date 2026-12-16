@@ -199,12 +199,12 @@ class CloudTests(unittest.TestCase):
     def test_takeoff_requires_the_ground_prompt_and_confirms_altitude_controls(self):
         task = Mock()
         task.lang.cloud_route.matchers_for_all_locales.side_effect = lambda key: [key]
-        task.loop.side_effect = [["ground"], ["transition", "air"], ["air"]]
+        task.loop.side_effect = [["ground", None, "ground", "transition", "air", "ground"], ["air"]]
         task.ocr.side_effect = lambda *_, frame, match: (
             (frame == "ground" and match == ["takeoff"]) or (frame == "air" and match == ["altitude"])
         )
         SuperQueueTask._ensure_airborne(task)
-        self.assertEqual([call.args for call in task.send_key.call_args_list], [("space",), ("space",)])
+        self.assertEqual([call.args for call in task.send_key.call_args_list], [("space",)] * 4)
         task.send_key.reset_mock()
         SuperQueueTask._ensure_airborne(task)
         task.send_key.assert_not_called()
@@ -255,6 +255,7 @@ class CloudTests(unittest.TestCase):
         task, locator = Mock(), Mock()
         locator.area.projection.rotation_deg = 0
         locator.locate.return_value = (0.0, 0.0)
+        task.active_time.return_value = 0.0
         for headings, confirmed in [([0.0, 1.0, None, 10.0], True), ([0.0, 1.0, None], False)]:
             task.loop.return_value = range(len(headings))
             with patch("src.route.navigation.minimap_heading", side_effect=headings):
@@ -286,10 +287,8 @@ class CloudTests(unittest.TestCase):
             return angle
 
         task._route_turn.side_effect = lambda dx, dy: turns.append((now, dx)) or True
-        with (
-            patch("src.route.navigation.time.monotonic", side_effect=lambda: now),
-            patch("src.route.navigation.minimap_heading", side_effect=heading),
-        ):
+        task.active_time.side_effect = lambda: now
+        with patch("src.route.navigation.minimap_heading", side_effect=heading):
             self.assertTrue(RouteNavigationMixin._face_departure(task, locator, direction=10.0))
         self.assertEqual(turns, [(0.0, 85), (0.91, 42)])
 
@@ -309,10 +308,8 @@ class CloudTests(unittest.TestCase):
                 locator.area.projection.rotation_deg = 0
                 locator.locate.return_value = (0.0, 0.0)
                 task.loop.side_effect = frames
-                with (
-                    patch("src.route.navigation.time.monotonic", side_effect=lambda: now),
-                    patch("src.route.navigation.minimap_heading", side_effect=lambda frame, **_: frame),
-                ):
+                task.active_time.side_effect = lambda: now
+                with patch("src.route.navigation.minimap_heading", side_effect=lambda frame, **_: frame):
                     self.assertFalse(RouteNavigationMixin._face_departure(task, locator, direction=bearing))
                 task._route_turn.assert_called_once_with(first_dx, 0)
 
@@ -341,6 +338,7 @@ class CloudTests(unittest.TestCase):
     def test_hover_nudge_checks_stop_position_and_releases_each_pulse(self):
         task, locator = Mock(), Mock()
         locator.area.projection.rotation_deg = 0
+        task.loop.return_value = [object(), None, object()]
         task._resting_position.side_effect = [(0.0, 0.0), (4.5, 0.0), (3.2, 0.0)]
         target = RoutePose((3.0, 0.0), True)
         with patch("cloud.route.minimap_heading", return_value=90):

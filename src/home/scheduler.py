@@ -80,7 +80,7 @@ class TerminalRunner:
 
     def _finish_visit(self):
         self._close()
-        self.task.send_key("esc", after_sleep=0.25)
+        self.nav.leave_list()
         if self.task.ui_ensure(page_home) is False:
             raise HomeReadError("Could not leave production")
         self.locations.clear()

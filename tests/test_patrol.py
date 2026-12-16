@@ -374,6 +374,12 @@ class PatrolTest(unittest.TestCase):
         self.held = set()
         self.presses = []
 
+        def observed_team(_frame):
+            slot = int(task.send_key.call_args.args[0]) if task.send_key.called else 3
+            return True, slot - 1, 3
+
+        self.enterContext(patch("src.patrol.scheduler.TeamManager.team_state", side_effect=observed_team))
+
         def down(key, **kwargs):
             self.presses.append(key)
             self.held.add(key)
@@ -438,6 +444,20 @@ class PatrolTest(unittest.TestCase):
         with Image.open(result.report / doc["map"]) as image:
             self.assertEqual(image.size, (1920, 1080))
             self.assertIn((255, 224, 77), {color for _, color in image.getcolors(1 << 20) or []})
+
+    def test_switch_retries_the_same_slot_until_the_hud_changes(self):
+        scheduler = self.flight()
+        scheduler.segment = 0
+        scheduler.position = self.plan.origin
+        scheduler._arrived = True
+        with patch(
+            "src.patrol.scheduler.TeamManager.team_state",
+            side_effect=[(True, 2, 3), (False, -1, 0), (True, 2, 3), (True, 0, 3), (True, 0, 3)],
+        ):
+            for tick in (0, 3, 6, 9, 9.1):
+                self.now = tick
+                scheduler.on_frame(object())
+        self.assertEqual([c.args[0] for c in scheduler.task.send_key.call_args_list], ["1", "1", "2"])
 
     def test_cancellation_releases_keys_and_preserves_partial_report(self):
         scheduler = self.flight()

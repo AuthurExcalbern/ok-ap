@@ -37,25 +37,19 @@ class BuildingNavigator:
         # 列表滚动时也会经过同一坐标，队列和建筑必须在同一帧内出现。
         return self.queue_visible(frame) and matches_building_detail(frame, building)
 
-    def open(self, building: HomeBuilding, target: Box, *, retry=False) -> None:
-        """Only hatch visits retry a missed click while the same grid is still visible."""
-        retry_at = 0.0
-
-        def enter():
-            nonlocal retry_at
-            now = self.task.active_time()
-            if now >= retry_at and self.list_ready(self.task.frame):
-                self.task.click_box(target, after_sleep=0)
-                retry_at = now + 1
-
-        if not retry:
-            self.task.click_box(target, after_sleep=0)
-        self.task.wait_until(
-            lambda: self.on_building(self.task.frame, building),
-            time_out=10,
-            pre_action=enter if retry else None,
-            raise_if_not_found=True,
-        )
+    def open(self, building: HomeBuilding, target: Box) -> None:
+        """目录位置可能来自之前的遍历。每次都在同一格重新找建筑。"""
+        x, y = target.center()
+        for frame in self.task.loop(10, raise_if_time_out=False):
+            if self.on_building(frame, building):
+                return
+            if self.list_ready(frame):
+                for card in self.cards(building, frame).values():
+                    cx, cy = card.center()
+                    if abs(cx - x) < target.width / 2 and abs(cy - y) < target.height / 2:
+                        self.task.click_box(card, after_sleep=0.6)
+                        break
+        raise WaitFailedException(f"Could not enter building {building}")
 
     def list_visible(self, frame) -> bool:
         return frame is not None and self.task.find_one(FeatureList.home_building_check, frame=frame) is not None
@@ -74,22 +68,39 @@ class BuildingNavigator:
         """Read one ready list frame, even when the target is absent."""
         return find_building_cards(self.list_frame() if frame is None else frame, building)
 
+    def _detail_visible(self, frame):
+        return frame is not None and (
+            self.queue_visible(frame)
+            or matches_building_detail(frame, HomeBuilding.FORGE)
+            or any(matches_building_detail(frame, b) for b in CRAFTS_BY_BUILDING)
+        )
+
     def close(self) -> None:
-        self.task.send_key("esc", after_sleep=0)
-        self.list_frame()
+        for frame in self.task.loop(5, raise_if_time_out=False):
+            if self.list_ready(frame):
+                return
+            if self._detail_visible(frame):
+                self.task.send_key("esc", after_sleep=0.6)
+        raise WaitFailedException("Building Management did not appear")
+
+    def leave_list(self) -> None:
+        for frame in self.task.loop(6, raise_if_time_out=False):
+            if frame is None:
+                continue
+            if self.task._ui_page_appear_in_frame(page_home, frame):
+                return
+            if self.list_ready(frame):
+                self.task.send_key("esc", after_sleep=0.6)
+        raise WaitFailedException("Could not leave Building Management")
 
     def ensure_list(self) -> None:
         """复用已打开的列表，从生产详情返回，或从家园主页点击管理入口。"""
         frame = self.task.next_frame()
         if frame is None:
             raise WaitFailedException("Missing frame while opening Building Management")
-        if self.list_visible(frame):
+        if self.list_ready(frame):
             return
-        if (
-            self.queue_visible(frame)
-            or matches_building_detail(frame, HomeBuilding.FORGE)
-            or any(matches_building_detail(frame, b) for b in CRAFTS_BY_BUILDING)
-        ):
+        if self._detail_visible(frame):
             self.close()
             return
         if not self.task.ui_ensure(page_home):
@@ -108,23 +119,34 @@ class BuildingNavigator:
                 retry_at = now + 1
         raise WaitFailedException("Building Management did not appear")
 
-    def _grid_hash(self):
-        frame = self.task.next_frame()
-        if frame is None:
-            raise WaitFailedException("Missing frame while scrolling Building Management")
-        return perceptual_hash(self.task.box_of_screen(*BUILDING_GRID).crop_frame(frame))
-
     def scroll(self, *, down: bool) -> bool:
-        """Move two rows and return True at the corresponding boundary."""
-        before = self._grid_hash()
-        self.task.scroll_relative(0.5, 0.5, -18 if down else 18, after_sleep=0.2)
-        return hamming_distance(before, self._grid_hash()) <= 3
+        """滚动两行。持续多次看到原页才判断到达边界。"""
+        before = None
+        attempts = 0
+        box = self.task.box_of_screen(*BUILDING_GRID)
+        for frame in self.task.loop(6, raise_if_time_out=False):
+            if not self.list_ready(frame):
+                continue
+            current = perceptual_hash(box.crop_frame(frame))
+            if before is not None:
+                if hamming_distance(before, current) > 3:
+                    return False
+                if attempts >= 3:
+                    return True
+            before = current
+            self.task.scroll_relative(0.5, 0.5, -18 if down else 18, after_sleep=0.35)
+            attempts += 1
+        raise WaitFailedException("Missing building grid after scrolling")
 
     def seek(self, current: int, target: int) -> None:
-        """Return to an indexed page. A clamped scroll cannot be reversed reliably."""
+        """逐页确认位移。末页滚动距离可能被截断，回退时先找页首。"""
         if target < current:
-            self.task.scroll_relative(0.5, 0.5, 100, after_sleep=0.25)
+            for _ in range(self.MAX_SCROLLS):
+                if self.scroll(down=False):
+                    break
+            else:
+                raise WaitFailedException("Could not verify first building page")
             current = 0
-        if target > current:
-            self.task.scroll_relative(0.5, 0.5, -18 * (target - current), after_sleep=0.28)
-        self.list_frame()
+        for _ in range(current, target):
+            if self.scroll(down=True):
+                raise WaitFailedException("Could not reach indexed building page")

@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable
 from functools import wraps
 from typing import Protocol, cast
@@ -80,29 +79,30 @@ class _StartupLoginHelper(BaseGameTask):
             raise TaskDisabledException()
 
     def next_frame(self, time_out: float = 6.0):
-        deadline = time.monotonic() + time_out
-        while True:
+        deadline = self.active_time() + time_out
+        for _ in self.loop(time_out, yield_frame=False, raise_if_time_out=False):
             self._check_interrupted()
             if self.executor.can_capture():
-                remaining = max(0.05, deadline - time.monotonic())
+                remaining = max(0.05, deadline - self.active_time())
                 frame = self.executor.next_frame(time_out=min(0.1, remaining))
                 self._check_interrupted()
                 if frame is not None:
                     return frame
-            if time.monotonic() >= deadline:
-                return None
-            self.executor._wait_for_activity(min(0.1, max(0.0, deadline - time.monotonic())))
+            remaining = deadline - self.active_time()
+            if remaining > 0:
+                self.executor._wait_for_activity(min(0.1, remaining))
+        return None
 
     def sleep(self, timeout):
         if timeout <= 0:
             return True
         deadline = self.active_time() + timeout
-        while True:
+        for _ in self.loop(timeout, yield_frame=False, raise_if_time_out=False):
             self._check_interrupted()
             remaining = deadline - self.active_time()
-            if remaining <= 0:
-                return True
-            self.executor._wait_for_activity(min(remaining, 0.1))
+            if remaining > 0:
+                self.executor._wait_for_activity(min(remaining, 0.1))
+        return True
 
 
 def _resolve_app(executor):

@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from enum import Enum
+from itertools import chain
 
 from cv2.typing import MatLike
 from ok import WaitFailedException
@@ -23,14 +24,14 @@ from src.home.buildings import BuildingNavigator
 from src.home.harvest import claim_home
 from src.home.inventory import HomeInventory
 from src.home.production import (
-    PICKER_CLOSE_POS,
-    PICKER_USE_POS,
     QUEUE_CAPACITY,
     BatchUnconfirmed,
     InsufficientMaterials,
     RecipeNotFoundError,
+    apply_material_choice,
+    open_material_picker,
     scroll_views,
-    wait_view,
+    select_card,
 )
 from src.home.reading import HomeReadError, recognize
 from src.image.home_buildings import matches_building_detail
@@ -53,7 +54,7 @@ from src.image.home_forge import (
     selected_forge_option,
 )
 from src.image.home_items import crop, reference_frame
-from src.image.home_recipes import material_choice_info, material_slot_selected
+from src.image.home_recipes import material_slot_selected
 
 FORGE_SCROLL_POS: tuple[float, float] = (0.322, 0.500)
 FORGE_SCROLL_TOP_TICKS = 200
@@ -166,15 +167,7 @@ class ForgePanel:
             return None
         return len(self.find_claim_baskets(frame))
 
-    def wait_view(
-        self,
-        check: Callable[[MatLike], bool],
-        label: str,
-        timeout: float = 5.0,
-    ) -> MatLike:
-        return wait_view(self.task, check, label, timeout)
-
-    def wait_queue_settled(
+    def read_queue(
         self,
         label: str = "forge queue",
         *,
@@ -215,23 +208,15 @@ class ForgePanel:
         scroll: Callable[[], None],
         limit: int,
     ) -> Generator[MatLike, None, None]:
-        return scroll_views(self.next_frame, FORGE_CARD_GRID, scroll, limit)
+        return scroll_views(self, FORGE_CARD_GRID, scroll, limit)
 
     def _select_visible_set(self, frame: MatLike, recipe: ForgingRecipe) -> MatLike | None:
-        cards = find_forge_set_cards(frame, recipe, include_locked=False)
-        if not cards:
-            cards = find_forge_set_cards(frame, recipe, include_locked=True)
-        for card in cards:
-            self.task.click_box(card, after_sleep=0.15)
-            try:
-                return self.wait_view(
-                    lambda current: self.on_set(current, recipe),
-                    f"forge set {recipe.name}",
-                    timeout=1.8,
-                )
-            except HomeReadError:
-                continue
-        return None
+        def cards(current):
+            return find_forge_set_cards(current, recipe, include_locked=False) or find_forge_set_cards(
+                current, recipe, include_locked=True
+            )
+
+        return select_card(self, frame, cards, lambda current: self.on_set(current, recipe))
 
     def _ensure_set_selected(self, frame: MatLike, recipe: ForgingRecipe) -> MatLike:
         if self.on_set(frame, recipe):
@@ -259,25 +244,20 @@ class ForgePanel:
     def open_recipe(self, frame: MatLike, recipe: ForgingRecipe) -> MatLike:
         """Select ``recipe``'s set card and left-aligned difficulty slot, blocking locked ``前往委托``."""
         if not self.on_recipe(frame, recipe):
-            frame = self._ensure_set_selected(frame, recipe)
+            self._ensure_set_selected(frame, recipe)
             expected_k, tier_count = difficulty_slot_index(recipe)
-            if active_difficulty_index(frame, tier_count) != expected_k or not self.on_recipe(frame, recipe):
-                slot_x = (1032 + 96 * expected_k) / 1920
-                slot_y = 308 / 1080
-                self.task.click(slot_x, slot_y, after_sleep=0.18)
-                try:
-                    frame = self.wait_view(
-                        lambda current: self.on_recipe(current, recipe),
-                        f"{recipe.name} tier {recipe.difficulty}",
-                        timeout=2.5,
-                    )
-                except HomeReadError as exc:
-                    latest = self.next_frame()
-                    if self.on_set(latest, recipe) and not forge_quantity_controls_visible(latest):
-                        raise ForgeRecipeLockedError(
-                            f"Forge recipe is locked: {recipe.name} (difficulty {recipe.difficulty})"
-                        ) from exc
-                    raise
+            for current in self.task.loop(5, raise_if_time_out=False):
+                if current is None or not self.on_set(current, recipe):
+                    continue
+                frame = current
+                if self.on_recipe(frame, recipe):
+                    break
+                if active_difficulty_index(frame, tier_count) != expected_k:
+                    self.task.click((1032 + 96 * expected_k) / 1920, 308 / 1080, after_sleep=0.4)
+                elif not forge_quantity_controls_visible(frame):
+                    raise ForgeRecipeLockedError(f"Forge recipe is locked: {recipe.name}")
+            else:
+                raise HomeReadError(f"Cannot verify {recipe.name} tier {recipe.difficulty}")
 
         if not forge_quantity_controls_visible(frame):
             raise ForgeRecipeLockedError(f"Forge recipe is locked: {recipe.name} (difficulty {recipe.difficulty})")
@@ -294,12 +274,13 @@ class ForgePanel:
         return None
 
     def _reset_to_min_quantity(self, recipe: ForgingRecipe) -> MatLike:
-        self.task.click(*FORGE_MIN_POS, after_sleep=0.18)
-        return self.wait_view(
-            lambda current: self.on_recipe(current, recipe) and self.read_quantity(current) == 1,
-            "minimum forge quantity",
-            timeout=2.5,
-        )
+        for frame in self.task.loop(4, raise_if_time_out=False):
+            if frame is None or not self.on_recipe(frame, recipe) or not forge_quantity_controls_visible(frame):
+                continue
+            if self.read_quantity(frame) == 1:
+                return frame
+            self.task.click(*FORGE_MIN_POS, after_sleep=0.35)
+        raise HomeReadError("Cannot verify minimum forge quantity")
 
     def _switch_slot_material(
         self,
@@ -308,8 +289,7 @@ class ForgePanel:
         option_count: int,
     ) -> MatLike:
         cx, cy, _ = FORGE_INGREDIENT_PLACEMENTS[slot_index]
-        self.task.click(cx / 1920, cy / 1080, after_sleep=0.20)
-        picker = self.wait_view(lambda current: material_choice_info(current) is not None, "forge material picker")
+        picker = open_material_picker(self, recipe, (cx, cy))
         ref = reference_frame(picker)
         columns = picker_option_columns(option_count)
 
@@ -325,24 +305,14 @@ class ForgePanel:
 
         candidates = unselected_ok or selected_ok
         if not candidates:
-            self.task.click(*PICKER_CLOSE_POS, after_sleep=0.18)
-            self.wait_view(lambda current: self.on_recipe(current, recipe), recipe.name)
+            apply_material_choice(self, recipe)
             raise InsufficientMaterials(
                 f"All material alternatives exhausted in slot {slot_index + 1} for {recipe.name}"
             )
 
-        target_x = candidates[0]
-        if not material_slot_selected(ref, target_x):
-            self.task.click(target_x / 1920, 420 / 1080, after_sleep=0.14)
-            self.wait_view(
-                lambda current: (
-                    material_choice_info(current) is not None
-                    and material_slot_selected(reference_frame(current), target_x)
-                ),
-                "selected forge ingredient option",
-            )
-        self.task.click(*PICKER_USE_POS, after_sleep=0.18)
-        return self.wait_view(lambda current: self.on_recipe(current, recipe), recipe.name)
+        return apply_material_choice(
+            self, recipe, candidates[0], valid=lambda frame, x: not picker_option_has_red_count(frame, x)
+        )
 
     def ensure_materials(self, frame: MatLike, recipe: ForgingRecipe) -> MatLike:
         """Substitute depleted multi-choice materials via the picker; raise ``InsufficientMaterials`` if exhausted."""
@@ -405,35 +375,40 @@ class ForgePanel:
             raise InsufficientMaterials(f"Ingredients reserved for delivery: {recipe.name}")
         return frame, allowed
 
-    def _wait_quantity_preview(
-        self,
-        recipe: ForgingRecipe,
-        *,
-        limit: int,
-    ) -> tuple[MatLike, int]:
-        previous: int | None = None
-
-        def settled(current: MatLike) -> bool:
-            nonlocal previous
-            if not self.on_recipe(current, recipe):
+    def _quantity_preview(self, recipe: ForgingRecipe, *, limit: int, free_slots: int) -> tuple[MatLike, int]:
+        previous = None
+        retry_at = 0.0
+        for frame in self.task.loop(8, raise_if_time_out=False):
+            if frame is None or not self.on_recipe(frame, recipe):
                 previous = None
-                return False
-            if not forge_quantity_controls_visible(current):
-                raise ForgeRecipeLockedError(f"Forge recipe is locked: {recipe.name} (difficulty {recipe.difficulty})")
-            if not forge_targeting_unset(current):
+                continue
+            if not forge_quantity_controls_visible(frame):
+                raise ForgeRecipeLockedError(f"Forge recipe is locked: {recipe.name}")
+            if not forge_targeting_unset(frame):
                 raise HomeReadError("Forge targeting blueprint slot is not empty")
-            if has_forge_red_ingredient_count(current):
-                number: int | None = 0
+            number = 0 if has_forge_red_ingredient_count(frame) else self.read_quantity(frame)
+            if number is None:
+                previous = None
+                continue
+            if number == previous and number in (0, limit):
+                return frame, number
+            if number and number != limit and self.task.active_time() >= retry_at:
+                # 一帧只修正一次。漏掉 + 时重试，已超过目标则反向修正。
+                if limit == free_slots:
+                    pos = FORGE_MAX_POS
+                elif limit == 1:
+                    pos = FORGE_MIN_POS
+                elif number > limit:
+                    pos = FORGE_MINUS_POS
+                else:
+                    pos = FORGE_PLUS_POS
+                self.task.click(*pos, after_sleep=0.25)
+                retry_at = self.task.active_time() + 0.35
+                previous = None
             else:
-                qty = self.read_quantity(current)
-                number = qty if (qty is not None and 1 <= qty <= limit) else None
-            unchanged = number is not None and number == previous
-            previous = number
-            return unchanged
-
-        frame = self.wait_view(settled, "forge quantity preview")
-        assert previous is not None
-        return frame, previous
+                previous = number
+                self.task.sleep(0.1)
+        raise HomeReadError("Could not verify forge quantity")
 
     def start_batch(
         self,
@@ -442,7 +417,7 @@ class ForgePanel:
         requested: int,
         free_slots: int,
     ) -> int:
-        """Configure batch size (``MAX`` or ``MIN`` + ``+``), click Start once, and confirm queue decrement."""
+        """Configure batch size (``MAX`` or ``MIN`` + ``+``), then verify the exact queue decrement."""
         if requested <= 0:
             raise ValueError("Requested forge batch size must be positive")
         if not 1 <= free_slots <= QUEUE_CAPACITY:
@@ -453,48 +428,63 @@ class ForgePanel:
             raise HomeReadError("Forge targeting blueprint slot is not empty")
 
         desired = min(requested, free_slots)
-        if desired >= free_slots:
-            self.task.click(*FORGE_MAX_POS, after_sleep=0.20)
-        else:
-            self.task.click(*FORGE_MIN_POS, after_sleep=0.18)
-            for _ in range(desired - 1):
-                self.task.click(*FORGE_PLUS_POS, after_sleep=0.16)
-
-        ready_frame, actual = self._wait_quantity_preview(recipe, limit=desired)
+        ready_frame, actual = self._quantity_preview(recipe, limit=desired, free_slots=free_slots)
         if actual == 0:
             raise InsufficientMaterials(f"Insufficient ingredients for {recipe.name}")
 
-        idle_now = self.count_idle_slots(ready_frame)
-        if idle_now != free_slots:
-            ready_frame = self.wait_view(
-                lambda current: (
-                    self.on_recipe(current, recipe)
-                    and forge_quantity_controls_visible(current)
-                    and forge_targeting_unset(current)
-                    and not has_forge_red_ingredient_count(current)
-                    and self.read_quantity(current) == actual
-                    and self.count_idle_slots(current) == free_slots
-                ),
-                "consistent forge queue slots before Start",
-            )
-
-        # MIN/MAX or a delayed picker transition can change the selected stack.
         if self.material_limit(ready_frame, recipe, actual) < actual:
             raise InsufficientMaterials(f"Ingredients reserved for delivery: {recipe.name}")
+        if self.count_idle_slots(ready_frame) != free_slots:
+            raise HomeReadError("Forge queue changed before Start")
+
         expected_idle = free_slots - actual
         if self.before_start is not None:
             self.before_start(actual)
         try:
-            self.task.click(*FORGE_START_POS, after_sleep=0)
-            self.wait_queue_settled(
-                "forge queue after starting batch",
-                accept=lambda _f, idle, _b: idle == expected_idle,
-            )
+            retry_at = None
+            changed = False
+            previous = None
+            streak = 0
+            for current in chain((ready_frame,), self.task.loop(8, raise_if_time_out=False)):
+                if retry_at is not None:
+                    if current is None:
+                        previous = None
+                        continue
+                    if not self.on_building(current):
+                        changed = True
+                        previous = None
+                        continue
+                    idle = self.count_idle_slots(current)
+                    baskets = self.count_claim_baskets(current)
+                    if idle is None or baskets is None or idle + baskets > QUEUE_CAPACITY:
+                        previous = None
+                        continue
+                    state = idle, baskets
+                    streak = streak + 1 if previous == state else 1
+                    previous = state
+                    changed |= idle != free_slots
+                    if streak >= self.SETTLE_FRAMES and idle == expected_idle:
+                        return actual
+                    if changed or streak < self.SETTLE_FRAMES or self.task.active_time() < retry_at:
+                        self.task.sleep(self.SETTLE_INTERVAL)
+                        continue
+                    if not (
+                        self.on_recipe(current, recipe)
+                        and forge_quantity_controls_visible(current)
+                        and forge_targeting_unset(current)
+                        and not has_forge_red_ingredient_count(current)
+                        and self.read_quantity(current) == actual
+                        and self.material_limit(current, recipe, actual) == actual
+                    ):
+                        changed = True
+                        continue
+                self.task.click(*FORGE_START_POS, after_sleep=0)
+                retry_at = self.task.active_time() + 2
+                previous = None
+                self.task.sleep(self.SETTLE_INTERVAL)
         except (HomeReadError, PageNotFoundError, WaitFailedException, TimeoutError) as exc:
-            raise BatchUnconfirmed(
-                f"Could not confirm forge batch of {actual} for {recipe.name}; never repeating Start click"
-            ) from exc
-        return actual
+            raise BatchUnconfirmed(f"Could not confirm forge batch of {actual} for {recipe.name}") from exc
+        raise BatchUnconfirmed(f"Could not confirm forge batch of {actual} for {recipe.name}")
 
 
 class ForgeRunner:
@@ -532,7 +522,7 @@ class ForgeRunner:
                     break
                 tiles = self.nav.cards(HomeBuilding.FORGE)
                 for cell in sorted(tiles, reverse=True):
-                    self.nav.open(HomeBuilding.FORGE, tiles[cell], retry=True)
+                    self.nav.open(HomeBuilding.FORGE, tiles[cell])
                     return True
         return False
 
@@ -540,9 +530,9 @@ class ForgeRunner:
         frame = self.task.next_frame()
         if panel.on_building(frame) or (frame is not None and matches_building_detail(frame, HomeBuilding.FORGE)):
             self.nav.close()
-            self.task.send_key("esc", after_sleep=0.25)
+            self.nav.leave_list()
         elif self.nav.list_visible(frame):
-            self.task.send_key("esc", after_sleep=0.25)
+            self.nav.leave_list()
         if not self.task.ui_ensure(page_home):
             raise HomeReadError("Could not leave forge")
 
@@ -589,7 +579,7 @@ class ForgeRunner:
 
             ready = (baskets >= 1 and idle + baskets >= QUEUE_CAPACITY) if drain_all else (baskets >= 1)
             if ready:
-                return panel.wait_queue_settled(
+                return panel.read_queue(
                     "completed forge baskets",
                     accept=(
                         (lambda _f, i, b: b >= 1 and i + b >= QUEUE_CAPACITY)
@@ -750,7 +740,7 @@ class ForgeRunner:
                         on_progress(result)
                     return result
 
-                frame, free_slots, baskets = panel.wait_queue_settled("forge queue")
+                frame, free_slots, baskets = panel.read_queue("forge queue")
                 prior_busy = max(0, QUEUE_CAPACITY - free_slots - baskets)
 
                 if free_slots <= 0 or (resuming and free_slots < QUEUE_CAPACITY):

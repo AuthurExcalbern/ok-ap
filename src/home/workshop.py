@@ -6,15 +6,16 @@ from src.data.feature_list import FeatureList
 from src.data.home_orders import BACKPACK_ITEMS, FOOD_PRIORITIES, output_ids
 from src.home.planner import PARTICLES, Batch
 from src.home.production import (
-    PICKER_CLOSE_POS,
-    PICKER_USE_POS,
     QUEUE_CAPACITY,
     QUEUE_SLOT_CENTERS,
     ProductionPanel,
+    apply_material_choice,
+    open_material_picker,
 )
 from src.home.reading import HomeReadError, ratio, recognize
 from src.image.home_items import detail_area, item_score, reference_frame
-from src.image.home_recipes import ingredient_grade, material_choice_info, material_slot_selected, product_grade
+from src.image.home_recipes import ingredient_grade, material_choice_info, product_grade
+from src.image.stability import hamming_distance, perceptual_hash
 
 MATERIAL_CENTERS = ((1298, 361), (1349, 466), (1492, 495), (1612, 484))
 
@@ -32,34 +33,14 @@ class Workshop:
         self.task = panel.task
         self.building = panel.building
 
-    def _picker(self, index=0):
-        x, y = MATERIAL_CENTERS[index]
-        self.task.click(x / 1920, y / 1080, after_sleep=0.2)
-        return self.panel.wait_view(material_choice_info, "material picker")
+    def _picker(self, recipe, index=0):
+        return open_material_picker(self.panel, recipe, MATERIAL_CENTERS[index])
 
-    def _select(self, x, recipe):
-        def click_option():
-            self.task.click(x / 1920, 420 / 1080, after_sleep=0.12)
+    def _select(self, x, recipe, icon=None):
+        def valid(frame, column):
+            return icon is None or item_score(detail_area(frame, (column, 420, 102)), icon) >= 0.62
 
-        click_option()
-        retry_at = self.task.active_time() + 0.5
-
-        def selected(frame):
-            nonlocal retry_at
-            if not material_choice_info(frame):
-                return False
-            if material_slot_selected(reference_frame(frame), x):
-                return True
-            # A picker can still be animating on its first readable frame.
-            # Only retry the option, never the confirmation or start button.
-            if retry_at is not None and self.task.active_time() >= retry_at:
-                retry_at = None
-                click_option()
-            return False
-
-        self.panel.wait_view(selected, "selected ingredient")
-        self.task.click(*PICKER_USE_POS, after_sleep=0.15)
-        self.panel.wait_view(lambda f: self.panel.on_recipe(f, recipe), recipe.name)
+        return apply_material_choice(self.panel, recipe, x, valid=valid)
 
     @staticmethod
     def _wood_matches(frame, item):
@@ -69,10 +50,10 @@ class Workshop:
         item = job.inputs[0][0]
         if self._wood_matches(frame, item):
             return
-        picker = self._picker()
+        picker = self._picker(job.recipe)
         for x in (879, 1027):
             if item_score(detail_area(picker, (x, 420, 102)), BACKPACK_ITEMS[item].icon) >= 0.7:
-                self._select(x, job.recipe)
+                self._select(x, job.recipe, BACKPACK_ITEMS[item].icon)
                 return
         raise HomeReadError(f"Wood option not found: {item}")
 
@@ -87,44 +68,49 @@ class Workshop:
             result.append((int(pair[0]), x))
         return result
 
-    def _particle_options(self, required):
-        frame = self._picker()
+    def _particle_options(self, recipe, required):
+        frame = self._picker(recipe)
         first = self._particle_page(frame, (625, 772, 920, 1068, 1215))
         if max(first)[0] >= required:
             return first, []
         # Wheel events don't move this horizontal list. One column overlaps.
-        self._scroll_options()
-        last = self._particle_page(
-            self.panel.wait_view(material_choice_info, "last particles"), (692, 840, 987, 1134, 1282)
-        )
+        last = self._particle_page(self._scroll_options(frame), (692, 840, 987, 1134, 1282))
         if first[-1][0] != last[0][0]:
             raise HomeReadError("Particle list did not reach its end")
         return first, last[1:]
 
-    def _scroll_options(self):
-        self.task.swipe(
-            round(0.626 * self.task.width),
-            round(0.407 * self.task.height),
-            round(0.274 * self.task.width),
-            round(0.407 * self.task.height),
-            450,
-        )
-        self.task.sleep(0.4)
+    def _scroll_options(self, first):
+        def icons(frame):
+            return perceptual_hash(reference_frame(frame)[380:462, 560:1330])
+
+        baseline = icons(first)
+        for frame in self.task.loop(5, raise_if_time_out=False):
+            if frame is None or not material_choice_info(frame):
+                continue
+            if hamming_distance(baseline, icons(frame)) > 3:
+                return frame
+            self.task.swipe(
+                round(0.626 * self.task.width),
+                round(0.407 * self.task.height),
+                round(0.274 * self.task.width),
+                round(0.407 * self.task.height),
+                450,
+            )
+            self.task.sleep(0.4)
+        raise HomeReadError("Material list did not move")
 
     def particle_stock(self, recipe, required):
         self.panel.open_recipe(self.panel.next_frame(), recipe)
-        first, last = self._particle_options(required)
-        self.task.click(*PICKER_CLOSE_POS, after_sleep=0.15)
-        self.panel.wait_view(lambda f: self.panel.on_recipe(f, recipe), recipe.name)
+        first, last = self._particle_options(recipe, required)
+        apply_material_choice(self.panel, recipe)
         return sum(q for q, _ in first + last)
 
     def _choose_particles(self, job):
-        first, last = self._particle_options(job.quantity)
+        first, last = self._particle_options(job.recipe, job.quantity)
         quantity, x = max(first + last)
         if last and (quantity, x) in first:
-            self.task.click(*PICKER_CLOSE_POS, after_sleep=0.2)
-            self.panel.wait_view(lambda f: self.panel.on_recipe(f, job.recipe), job.recipe.name)
-            self._picker()
+            apply_material_choice(self.panel, job.recipe)
+            self._picker(job.recipe)
         if not quantity:
             raise HomeReadError("No elemental particles left")
         self._select(x, job.recipe)
@@ -138,32 +124,29 @@ class Workshop:
         for index, expected in ingredients:
             if ingredient_grade(frame, index) == expected:
                 continue
-            picker = self._picker(index)
+            picker = self._picker(job.recipe, index)
             x = 953 + (expected - 3) * 148
             icon = BACKPACK_ITEMS[job.inputs[index][0]].icon
             if item_score(detail_area(picker, (x, 420, 102)), icon) < 0.62:
                 raise HomeReadError("Cannot identify the requested food ingredient")
-            self._select(x, job.recipe)
-            frame = self.panel.wait_view(
-                lambda f, i=index, g=expected: self.panel.on_recipe(f, job.recipe) and ingredient_grade(f, i) == g,
-                "selected ingredient grade",
-            )
+            frame = self._select(x, job.recipe, icon)
+            if ingredient_grade(frame, index) != expected:
+                raise HomeReadError("Could not verify selected ingredient grade")
 
     def _choose_herb(self, index, key, recipe):
-        picker = self._picker(index)
+        picker = self._picker(recipe, index)
         for page, columns in enumerate(((625, 772, 920, 1068, 1215), (692, 840, 987, 1134, 1282))):
             if page:
-                self._scroll_options()
-                picker = self.panel.wait_view(material_choice_info, "remaining herbs")
+                picker = self._scroll_options(picker)
             for x in columns:
                 if item_score(detail_area(picker, (x, 420, 102)), BACKPACK_ITEMS[key].icon) >= 0.7:
-                    self._select(x, recipe)
+                    self._select(x, recipe, BACKPACK_ITEMS[key].icon)
                     return
         raise HomeReadError(f"Herb not found: {key}")
 
     def enqueue(self, job: Batch, before_start=None) -> Running | None:
-        """Touch only a free slot. A failed confirmation never retries the start click."""
-        frame, free = self.panel.wait_queue("free production slots")
+        """Only start after verifying the planned ingredients and free slots."""
+        frame, free = self.panel.read_queue("free production slots")
         if not free:
             return None
         frame = self.panel.open_recipe(frame, job.recipe)
@@ -216,7 +199,7 @@ class Workshop:
 
     def matches_slots(self, rows: list[Running]) -> bool:
         """Disambiguate buildings of the same type without collecting or starting anything."""
-        frame, free = self.panel.wait_queue("production slots on return")
+        frame, free = self.panel.read_queue("production slots on return")
         if any(row.slot >= QUEUE_CAPACITY - free for row in rows):
             return False
         for row in rows:

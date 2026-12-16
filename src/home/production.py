@@ -3,12 +3,12 @@
 import re
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
+from itertools import chain
 
 import cv2
 from cv2.typing import MatLike
 from ok import WaitFailedException
 
-from src.core.base_game_task import BaseGameTask
 from src.data.feature_list import FeatureList
 from src.data.home_buildings import HomeBuilding
 from src.data.home_orders import CRAFTS_BY_BUILDING
@@ -16,8 +16,15 @@ from src.data.home_recipes import HomeRecipe
 from src.data.page import PageNotFoundError
 from src.home.buildings import BuildingNavigator
 from src.home.reading import HomeReadError, clean, item_name, ratio
-from src.image.home_items import crop
-from src.image.home_recipes import RECIPE_GRID, find_recipe_cards, has_red_ingredient_count, matches_recipe_detail
+from src.image.home_items import crop, reference_frame
+from src.image.home_recipes import (
+    RECIPE_GRID,
+    find_recipe_cards,
+    has_red_ingredient_count,
+    matches_recipe_detail,
+    material_choice_info,
+    material_slot_selected,
+)
 from src.image.stability import hamming_distance, perceptual_hash
 
 QUEUE_CAPACITY = 4
@@ -80,43 +87,76 @@ def count_idle_slots(task, frame: MatLike) -> int:
     )
 
 
-def wait_view(
-    task: BaseGameTask,
-    check: Callable[[MatLike], object],
-    label: str,
-    timeout: float = 5.0,
-) -> MatLike:
-    """Poll frames on ``task`` until ``check(frame)`` returns truthy, preserving the last read error."""
-    reason: Exception | None = None
-    for frame in task.loop(timeout, raise_if_time_out=False):
-        if frame is None:
+def scroll_views(panel, region, scroll: Callable[[], None], limit: int) -> Generator[MatLike, None, None]:
+    """只交付新页面。滚轮可能丢失，连续三次没有位移才判定边界。"""
+    previous = None
+    misses = pages = 0
+    for frame in panel.task.loop(5 + limit * 2, raise_if_time_out=False):
+        if frame is None or not panel.on_building(frame):
             continue
-        try:
-            if check(frame):
-                return frame
-        except HomeReadError as exc:
-            reason = exc
-        task.sleep(0.10)
-    raise HomeReadError(f"Timed out waiting for {label}") from reason
-
-
-def scroll_views(
-    next_frame: Callable[[], MatLike],
-    region: tuple[float, float, float, float],
-    scroll: Callable[[], None],
-    limit: int,
-) -> Generator[MatLike, None, None]:
-    """Yield the initial view and each perceptually changed view, stopping at the scroll boundary."""
-    previous: int | None = None
-    for index in range(limit + 1):
-        frame = next_frame()
         fingerprint = perceptual_hash(crop(frame, *region))
         if previous is not None and hamming_distance(previous, fingerprint) <= 2:
-            return
-        yield frame
-        previous = fingerprint
-        if index < limit:
-            scroll()
+            misses += 1
+            if misses >= 3:
+                return
+        else:
+            yield frame
+            if pages >= limit:
+                return
+            pages += 1
+            misses = 0
+            previous = fingerprint
+        scroll()
+    raise HomeReadError("Screenshot timed out while scrolling recipes")
+
+
+def select_card(panel, frame, cards, selected):
+    """同图标可能对应多个配方。按当前帧的置信度依次查找，每次点选后先核对详情。"""
+    candidates = cards(frame)
+    if not candidates:
+        return None
+    for index in range(len(candidates)):
+        for current in panel.task.loop(2.5, raise_if_time_out=False):
+            if current is None or not panel.on_building(current):
+                continue
+            if selected(current):
+                return current
+            options = cards(current)
+            if index < len(options):
+                panel.task.click_box(options[index], after_sleep=0.45)
+    return None
+
+
+def open_material_picker(panel, recipe, center):
+    x, y = center
+    for frame in panel.task.loop(5, raise_if_time_out=False):
+        if frame is None:
+            continue
+        if material_choice_info(frame):
+            return frame
+        if panel.on_recipe(frame, recipe):
+            panel.task.click(x / 1920, y / 1080, after_sleep=0.4)
+    raise HomeReadError("Cannot open the material picker")
+
+
+def apply_material_choice(panel, recipe, x=None, *, valid=None):
+    """弹窗里只操作本帧核实的选项。x 为空时仅关闭，选中后才可点使用。"""
+    closing = False
+    for frame in panel.task.loop(6, raise_if_time_out=False):
+        if frame is None:
+            continue
+        if material_choice_info(frame):
+            if x is not None:
+                if valid is not None and not valid(frame, x):
+                    continue
+                if not material_slot_selected(reference_frame(frame), x):
+                    panel.task.click(x / 1920, 420 / 1080, after_sleep=0.35)
+                    continue
+            panel.task.click(*(PICKER_CLOSE_POS if x is None else PICKER_USE_POS), after_sleep=0.4)
+            closing = True
+        elif closing and panel.on_recipe(frame, recipe):
+            return frame
+    raise HomeReadError(f"Could not confirm material choice for {recipe.name}")
 
 
 class ProductionPanel:
@@ -140,21 +180,18 @@ class ProductionPanel:
         if not self.on_building(frame):
             raise HomeReadError("The production building changed")
 
-    def wait_queue(self, label, accept=None):
+    def read_queue(self, label):
         previous = None
-
-        def read(frame):
-            nonlocal previous
-            self._require_building(frame)
+        for frame in self.task.loop(5, raise_if_time_out=False):
+            if frame is None or not self.on_building(frame):
+                previous = None
+                continue
             free = self.count_idle_slots(frame)
-            assert free is not None
-            stable = free == previous
+            if free is not None and free == previous:
+                return frame, free
             previous = free
-            return stable and (accept is None or accept(frame, free))
-
-        frame = self.wait_view(read, label)
-        assert previous is not None
-        return frame, previous
+            self.task.sleep(0.1)
+        raise HomeReadError(f"Could not verify {label}")
 
     def _words(self, frame, region):
         h, w = frame.shape[:2]
@@ -165,9 +202,6 @@ class ProductionPanel:
     def _text(self, frame, region):
         words = sorted(self._words(frame, region), key=lambda word: word[1])
         return clean("".join(word for word, _, _ in words))
-
-    def wait_view(self, check, label, timeout=5):
-        return wait_view(self.task, check, label, timeout)
 
     def _production_match(self, key, text):
         original = clean(text).casefold()
@@ -192,16 +226,15 @@ class ProductionPanel:
 
     def _scroll_views(self, region, scroll, limit):
         """Yield the initial view and each changed view, including the last page."""
-        return scroll_views(self.next_frame, region, scroll, limit)
+        return scroll_views(self, region, scroll, limit)
 
     def _select_visible_recipe(self, frame, recipe: HomeRecipe):
-        for card in find_recipe_cards(frame, recipe, self.building):
-            self.task.click_box(card, after_sleep=0)
-            try:
-                return self.wait_view(lambda current: self.on_recipe(current, recipe), recipe.name, 1.5)
-            except HomeReadError:
-                continue
-        return None
+        return select_card(
+            self,
+            frame,
+            lambda current: find_recipe_cards(current, recipe, self.building),
+            lambda current: self.on_recipe(current, recipe),
+        )
 
     def _search_recipe_panel(self, frame, recipe: HomeRecipe, *, selection_checked=False):
         if not selection_checked and self.on_recipe(frame, recipe):
@@ -248,16 +281,19 @@ class ProductionPanel:
                 required_tab = "all_recipes"
 
         if required_tab is not None:
-            hit = self.task.find_one(
-                RECIPE_TAB_FEATURES[required_tab], box=self.task.box_of_screen(*RECIPE_TAB_BOX), frame=frame
-            )
-            if hit is None:
+            inactive, *active = RECIPE_TAB_FEATURES[required_tab]
+            region = self.task.box_of_screen(*RECIPE_TAB_BOX)
+            for current in self.task.loop(6, raise_if_time_out=False):
+                if current is None or not self.on_building(current):
+                    continue
+                if self.task.find_one(active, box=region, frame=current):
+                    if (selected := self._search_recipe_panel(current, recipe)) is not None:
+                        return selected
+                    break
+                if hit := self.task.find_one(inactive, box=region, frame=current):
+                    self.task.click_box(hit, after_sleep=0.45)
+            else:
                 raise RecipeNotFoundError(f"The required recipe tab could not be read: {required_tab}")
-            height, width = frame.shape[:2]
-            x, y = hit.center()
-            self.task.click(x / width, y / height, after_sleep=0.45)
-            if (selected := self._search_recipe_panel(self.next_frame(), recipe)) is not None:
-                return selected
 
         raise RecipeNotFoundError(f"Recipe details could not be verified: {recipe.name}")
 
@@ -281,62 +317,58 @@ class ProductionPanel:
         return self._production_match("no_upgrade_chance", self._text(frame, UPGRADE_CHANCE))
 
     def refresh_quality(self, recipe: HomeRecipe, target, *, force=False):
-        control = None
-
-        def at_priority(frame, priority=None):
-            nonlocal control
-            if not self.on_recipe(frame, recipe):
-                return False
-            found = self._quality_control(frame)
-            if found is None or (priority is not None and found[0] != priority):
-                return False
-            control = found
-            return True
-
-        frame = self.wait_view(at_priority, "ingredient quality control")
-        assert control is not None
-        if control[0] == target:
-            if target == "low" and not force:
-                return frame
-            # Manually changing a slot leaves the old priority label visible.
-            priorities = ("low" if target == "high" else "high", target)
-        else:
-            priorities = (target,)
-        for priority in priorities:
+        # 手动改过原料时标签不会变化。需要刷新时先确认反向选项，再切回目标。
+        priority = None
+        for frame in self.task.loop(10, raise_if_time_out=False):
+            if frame is None or not self.on_recipe(frame, recipe) or not (control := self._quality_control(frame)):
+                continue
+            if priority is None:
+                priority = target
+                if control[0] == target and (force or target == "high"):
+                    priority = "low" if target == "high" else "high"
+            if control[0] == priority:
+                if priority == target:
+                    return frame
+                priority = target
             self.task.click(*control[1:], after_sleep=0.30)
-            frame = self.wait_view(
-                lambda frame, expected=priority: at_priority(frame, expected), f"{priority} ingredient quality priority"
-            )
-        return frame
+        raise HomeReadError(f"Cannot verify {target} ingredient priority")
 
     has_red_ingredient_count = staticmethod(has_red_ingredient_count)
 
-    def _wait_quantity_preview(self, verify, limit=None):
-        previous = None
-
-        def settled(frame):
-            nonlocal previous
-            number = None
-            if verify(frame):
-                number = 0 if self.has_red_ingredient_count(frame) else (self._quantity(frame) or None)
-            if number is not None and limit is not None and number > limit:
-                number = None
-            unchanged = number is not None and number == previous
-            previous = number
-            return unchanged
-
-        frame = self.wait_view(settled, "production quantity preview")
-        assert previous is not None
-        return frame, previous
-
-    def _preview_batch(self, requested, verify):
-        if requested <= 0:
-            raise ValueError("Batch size must be positive")
-        self.task.click(0.765, QUANTITY_ROW_Y)
-        for digit in str(requested):
-            self.task.send_key(digit)
-        self.task.send_key("enter", after_sleep=0.4)
-        return self._wait_quantity_preview(verify, limit=requested)
+    def _quantity_preview(self, verify, limit=None):
+        """少输一位、失焦或吞回车都会留下旧值。每次重新聚焦并输入整个数量。"""
+        previous = entered_from = None
+        retry_at = 0.0
+        for frame in self.task.loop(8, raise_if_time_out=False):
+            if frame is None or not verify(frame):
+                previous = None
+                continue
+            number = 0 if self.has_red_ingredient_count(frame) else self._quantity(frame)
+            if number is None:
+                previous = None
+                continue
+            if number == previous:
+                if not number or limit is None or number == limit:
+                    return frame, number
+                # Only accept a game-imposed cap after a visible change. A
+                # subsequence of the requested digits can also be a lost key.
+                if entered_from is not None and number != entered_from and number < limit:
+                    digits = iter(str(limit))
+                    if not all(digit in digits for digit in str(number)):
+                        return frame, number
+            if limit is not None and number and number != limit and self.task.active_time() >= retry_at:
+                entered_from = None
+                if self.task.click(0.765, QUANTITY_ROW_Y) is not False:
+                    typed = all(self.task.send_key(digit) is not False for digit in str(limit))
+                    accepted = self.task.send_key("enter", after_sleep=0.4)
+                    if typed and accepted is not False:
+                        entered_from = number
+                retry_at = self.task.active_time() + 0.6
+                previous = None
+            else:
+                previous = number
+                self.task.sleep(0.1)
+        raise HomeReadError("Could not verify production quantity preview")
 
     def start_batch(
         self,
@@ -347,53 +379,74 @@ class ProductionPanel:
         expected_free: int | None = None,
         before_start: Callable[[int], None] | None = None,
     ) -> StartedBatch:
-        """Confirm exactly one new slot. Only pre-click readings may be retried."""
+        """先记一笔待核对，只有原预览和空位持续不变才允许重发。"""
+        if requested <= 0:
+            raise ValueError("Batch size must be positive")
 
         def verify(current):
             return self.on_recipe(current, recipe) and (selection_ok is None or selection_ok(current))
 
-        frame, actual = self._preview_batch(requested, verify)
+        frame, actual = self._quantity_preview(verify, limit=requested)
         if actual == 0:
             raise InsufficientMaterials(f"Insufficient ingredients for {recipe.name}")
 
-        free_before = 0
+        def same_preview(current):
+            return verify(current) and not self.has_red_ingredient_count(current) and self._quantity(current) == actual
 
-        def ready(current):
-            nonlocal free_before
-            count = self.count_idle_slots(current)
-            if count is None:
-                raise HomeReadError("Screenshot timed out while reading production queue slots")
-            free_before = count
-            return count > 0 and (expected_free is None or count == expected_free)
-
+        free_before = None
+        previous = None
+        retry_at = 0.0
+        changed = False
+        slot = 0
         try:
-            has_space = ready(frame)
-        except HomeReadError:
-            self.wait_view(
-                lambda current: (
-                    verify(current)
-                    and self._quantity(current) == actual
-                    and not self.has_red_ingredient_count(current)
-                    and ready(current)
-                ),
-                "the same production quantity with a free slot",
-            )
-        else:
-            if not has_space:
-                raise HomeReadError("Production queue changed before confirming the batch")
-
-        slot = QUEUE_CAPACITY - free_before
-        if before_start:
-            before_start(actual)
-        try:
-            self.task.click(0.820, 0.839)
-            self.wait_queue(
-                "new production slot",
-                lambda current, free: free == free_before - 1 and self.slot_quantity(current, slot) == actual,
-            )
+            for current in chain((frame,), self.task.loop(8, raise_if_time_out=False)):
+                if current is None:
+                    previous = None
+                    continue
+                if free_before is None and current is not frame and not same_preview(current):
+                    continue
+                try:
+                    self._require_building(current)
+                    free = self.count_idle_slots(current)
+                except HomeReadError:
+                    changed |= free_before is not None
+                    previous = None
+                    continue
+                if free is None:
+                    previous = None
+                    continue
+                if free_before is None:
+                    if free <= 0 or (expected_free is not None and free != expected_free):
+                        raise HomeReadError("Production queue changed before confirming the batch")
+                    slot = QUEUE_CAPACITY - free
+                    if before_start:
+                        before_start(actual)
+                    free_before = free
+                else:
+                    stable = free == previous
+                    previous = free
+                    if free != free_before:
+                        changed = True
+                        if stable and free == free_before - 1 and self.slot_quantity(current, slot) == actual:
+                            return StartedBatch(slot, actual, self.task.active_time())
+                        self.task.sleep(0.1)
+                        continue
+                    if changed or not stable or self.task.active_time() < retry_at:
+                        self.task.sleep(0.1)
+                        continue
+                    if not same_preview(current):
+                        changed = True
+                        continue
+                self.task.click(0.820, 0.839)
+                previous = None
+                retry_at = self.task.active_time() + 2
+            if free_before is None:
+                raise HomeReadError("Could not verify the same production quantity with a free slot")
+            raise BatchUnconfirmed(f"Could not confirm {recipe.name} in slot {slot + 1}")
         except (HomeReadError, PageNotFoundError, WaitFailedException, TimeoutError) as exc:
+            if free_before is None:
+                raise
             raise BatchUnconfirmed(f"Could not confirm {recipe.name} in slot {slot + 1}") from exc
-        return StartedBatch(slot, actual, self.task.active_time())
 
     def slot_progress(self, frame, index: int):
         y = QUEUE_SLOT_CENTERS[index]

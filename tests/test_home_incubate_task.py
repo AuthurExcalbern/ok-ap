@@ -1,6 +1,6 @@
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -100,7 +100,11 @@ class HomeIncubateTests(unittest.TestCase):
         self.assertEqual(count_idle_slots(self.task, self.started), 3)
         self.replay(
             self.other,
+            self.other,
             self.queued,
+            self.queued,
+            self.ready,
+            self.ready,
             self.ready,
             self.prompt,
             self.prompt,
@@ -112,22 +116,24 @@ class HomeIncubateTests(unittest.TestCase):
             self.started,
             self.started,
         )
-        self.assertTrue(self.inc._start_next(self.other, 4))
-        _, free = self.inc._queue(after_start=4)
+        egg = self.inc._select_next(self.other, 4)
+        self.assertIsNotNone(egg)
+        _, free = self.inc._queue(after_start=4, egg=egg)
         self.assertEqual(free, 3)
         clicks = [c.args for c in self.click.call_args_list]
         self.assertEqual([round(c[0] * 1920) for c in clicks[:3]], [840, 967, 1574])
         self.assertEqual(
-            [c[0].name for c in clicks[3:]], [FeatureList.dialog_remember_uncheck, FeatureList.confirm_button_2]
+            [c[0].name for c in clicks[3:]],
+            [FeatureList.dialog_remember_uncheck] * 2 + [FeatureList.confirm_button_2] * 2,
         )
-        self.assertEqual(len(clicks), 5)
+        self.assertEqual(len(clicks), 7)
 
     def test_special_option_preserves_order_and_never_includes_busy_eggs(self):
         for enabled, expected in ((False, (586, 392)), (True, (1094, 244))):
             with self.subTest(enabled=enabled):
                 inc = HatchIncubator(self.task, include_special=enabled)
                 inc._preview = Mock(return_value=True)
-                self.assertTrue(inc._start_next(self.claim, 1))
+                self.assertTrue(inc._select_next(self.claim, 1))
                 egg = inc._preview.call_args.args[0]
                 self.assertEqual((egg.x, egg.y), expected)
 
@@ -139,19 +145,19 @@ class HomeIncubateTests(unittest.TestCase):
         self.assertEqual(scroll_position(frame), 0)
         self.assertGreater(scroll_position(scrolled) or 0, 100)
         self.inc._preview = Mock(return_value=True)
-        self.inc._queue = Mock(return_value=(scrolled, 4))
-        self.assertTrue(self.inc._start_next(frame, 4))
+        self.replay(frame, frame, scrolled)
+        self.assertTrue(self.inc._select_next(frame, 4))
         egg = self.inc._preview.call_args.args[0]
         self.assertEqual((egg.x, egg.y), (713, 286))
-        self.scroll.assert_called_once()
+        self.assertEqual(self.scroll.call_count, 2)
 
     def test_end_of_list_and_no_eggs_stop_without_click(self):
-        self.assertFalse(self.inc._start_next(self.empty, 4))
+        self.assertFalse(self.inc._select_next(self.empty, 4))
         frame = self.empty.copy()
         frame[193:455, 1200:1203] = 181
-        self.inc._queue = Mock(return_value=(frame, 4))
-        self.assertFalse(self.inc._start_next(frame, 4))
-        self.scroll.assert_called_once()
+        self.replay(*[frame] * 4)
+        self.assertFalse(self.inc._select_next(frame, 4))
+        self.assertEqual(self.scroll.call_count, 3)
         self.click.assert_not_called()
 
     def test_new_placement_skips_across_stations_and_refreshes_after_reordering(self):
@@ -162,7 +168,7 @@ class HomeIncubateTests(unittest.TestCase):
         with patch.object(HatchCollector, "process_building") as claim:
             inc.process_building()
         claim.assert_called_once()
-        self.assertEqual(inc._queue.call_args_list, [call(), call(after_start=2), call(after_start=1)])
+        self.assertEqual([c.kwargs.get("after_start") for c in inc._queue.call_args_list], [None, 2, 1])
         self.assertEqual([c.args[0].x for c in inc._preview.call_args_list], [840, 967, 967])
         self.assertEqual(inc.started, 3)
 
@@ -171,7 +177,9 @@ class HomeIncubateTests(unittest.TestCase):
             self.replay(self.claim, self.claim)
             self.inc.process_building()
             self.click.assert_not_called()
-            self.replay(self.other, self.other, self.other, self.queued, self.ready, self.ready, self.ready)
+            self.replay(
+                self.other, self.other, self.other, self.queued, self.queued, self.ready, self.ready, self.ready
+            )
             with self.assertRaisesRegex(WaitFailedException, "未能确认孵化已开始"):
                 self.inc.process_building()
         self.assertEqual(self.inc.started, 0)
@@ -183,7 +191,7 @@ class HomeIncubateTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.task.ocr = Mock(return_value=[Mock(name="button")])
                 self.task.ocr.return_value[0].name = text
-                self.replay(self.other, self.ready)
+                self.replay(self.ready, self.ready)
                 with self.assertRaises(WaitFailedException):
                     self.inc._preview(target, 4)
         self.click.assert_not_called()
@@ -205,10 +213,8 @@ class HomeIncubateTests(unittest.TestCase):
         self.replay(self.prompt, self.prompt, None, self.prompt)
         with self.assertRaises(WaitFailedException):
             self.inc._queue(after_start=4)
-        self.click.assert_called_once()
-        self.assertEqual(self.click.call_args.args[0].name, FeatureList.dialog_remember_uncheck)
-        self.click.reset_mock()
-        self.replay(self.checked, self.started, self.started)
-        self.inc._queue(after_start=4)
-        self.click.assert_called_once()
+        self.click.assert_not_called()
+        self.replay(self.ready, self.ready, self.checked, self.started, self.started)
+        self.inc._queue(after_start=4, egg=next(e for e in visible_eggs(self.ready) if e.selected))
+        self.assertEqual(self.click.call_count, 2)
         self.assertEqual(self.click.call_args.args[0].name, FeatureList.confirm_button_2)

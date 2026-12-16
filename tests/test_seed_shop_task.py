@@ -55,8 +55,7 @@ class SeedShopTests(unittest.TestCase):
         t.info_set = self.info = Mock()
         t.log_info = Mock()
         t.sleep = Mock()
-        t.wait_ui_stable = Mock(return_value=True)
-        t._wait_arrival_hud = self.arrival = Mock()
+        t._arrival_hud = self.arrival = Mock()
         t.is_loading_screen = Mock(side_effect=lambda frame: isinstance(frame, str) and frame == "loading")
 
     def frames(self, *frames):
@@ -90,17 +89,29 @@ class SeedShopTests(unittest.TestCase):
 
     def test_enter_or_reenter_before_moving(self):
         t = self.task
-        t.find_one = Mock(return_value=True)
+        t.find_one = Mock(side_effect=lambda *a, frame, **kw: frame != "hud")
+        t._map_hud = Mock(side_effect=lambda frame: frame == "hud")
         t._interact = Mock()
         for directions in (["enter_home"], ["leave_home", "enter_home"]):
             with self.subTest(directions=directions):
                 self.send_key.reset_mock()
                 self.arrival.reset_mock()
                 t._map_text = Mock(side_effect=lambda frame, key, region: frame == key)
-                self.frames(*(f for direction in directions for f in (direction, "old_hud", "loading")), "shop")
+                self.frames(*(f for direction in directions for f in ("hud", direction, "old_hud", "loading")), "shop")
                 t._open_shop()
                 self.assertEqual(self.send_key.call_args_list, [call("h", down_time=0.09)] * len(directions))
                 self.assertEqual(self.arrival.call_count, len(directions))
+
+    def test_lost_h_and_prompt_confirmation_both_retry_until_loading(self):
+        t = self.task
+        t.find_one = Mock(side_effect=lambda *a, frame, **kw: frame == "prompt")
+        t._map_hud = Mock(side_effect=lambda frame: frame == "hud")
+        t._map_text = Mock(side_effect=lambda _, key, __: key == "enter_home")
+        self.walk_frames("hud", "hud", None, "hud", "prompt", "prompt", "prompt", "hud", "loading")
+        self.assertTrue(t._switch_home())
+        self.assertEqual(self.send_key.call_args_list, [call("h", down_time=0.09)] * 2)
+        self.assertEqual(self.click.call_count, 2)
+        self.arrival.assert_called_once_with()
 
     def test_old_hud_after_confirmation_never_starts_movement(self):
         t = self.task
@@ -166,8 +177,17 @@ class SeedShopTests(unittest.TestCase):
         self.walk_frames(*([self.walking] * 10), self.prompt, self.walking, self.prompt, self.empty)
         t._open_shop()
         self.assertEqual(t._switch_home.call_args_list, [call(), call(), call(entering_only=True)])
-        self.assertEqual(self.key_up.call_args_list, [call("d"), call("w")] * 2)
+        # The second arrival already shows the prompt. Do not walk past the shop.
+        self.assertEqual(self.key_down.call_args_list, [call("w"), call("d")])
+        self.assertEqual(self.key_up.call_args_list, [call("d"), call("w")])
         self.send_key.assert_called_once_with("f", down_time=0.09)
+
+    def test_partial_direction_chord_releases_before_retry_on_field(self):
+        self.key_down.side_effect = [True, False, True, True]
+        self.walk_frames(self.walking, self.walking, self.prompt)
+        self.task._walk_to_shop()
+        self.assertEqual(self.key_down.call_args_list, [call("w"), call("d")] * 2)
+        self.assertEqual(self.key_up.call_args_list, [call("w"), call("d"), call("w")])
 
     def test_missing_interaction_releases_both_keys_and_limits_retries(self):
         t = self.task
@@ -196,7 +216,7 @@ class SeedShopTests(unittest.TestCase):
 
     def test_stale_hud_during_loading_does_not_trigger_reentry(self):
         self.task._switch_home = Mock(return_value=True)
-        self.task.is_loading_screen = Mock(return_value=True)
+        self.task.is_loading_screen = Mock(side_effect=lambda frame: frame is self.walking)
         self.walk_frames(*([self.walking] * 11), self.prompt, self.empty)
         self.task._open_shop()
         self.task._switch_home.assert_called_once_with()
@@ -204,7 +224,7 @@ class SeedShopTests(unittest.TestCase):
 
     def test_capture_error_releases_keys_without_reentering(self):
         self.task._switch_home = Mock(return_value=True)
-        self.task.next_frame = Mock(side_effect=RuntimeError("capture failed"))
+        self.task.next_frame = Mock(side_effect=[self.walking, RuntimeError("capture failed")])
         with self.assertRaisesRegex(RuntimeError, "capture failed"):
             self.task._open_shop()
         self.assertEqual(self.key_up.call_args_list, [call("d"), call("w")])
@@ -274,13 +294,15 @@ class SeedShopTests(unittest.TestCase):
             self.receipt,
             self.receipt,
             self.empty,
+            np.zeros_like(self.empty),
         )
+        t._map_hud = Mock(return_value=True)
         t.run()
         clicks = [c.args[0].center() for c in self.click.call_args_list]
         self.assertEqual(clicks[1:5:2], [(1728, 916), (1728, 916)])
         self.assertEqual(clicks.count((1661, 1006)), 1)
         self.info.assert_called_once_with("已购买种子", "红茄种子, 派派种子")
-        self.send_key.assert_called_once_with("esc")
+        self.send_key.assert_called_once_with("esc", after_sleep=0.6)
 
     def test_only_unavailable_seeds_leave_without_payment(self):
         t = self.task
@@ -288,11 +310,12 @@ class SeedShopTests(unittest.TestCase):
         t._open_shop = Mock()
         reordered = paste(self.empty.copy(), "reordered", 90, 250)
         reordered[980:1020] = self.empty[980:1020]
-        self.frames(reordered, reordered, reordered)
+        self.frames(reordered, reordered, reordered, np.zeros_like(reordered))
+        t._map_hud = Mock(return_value=True)
         t.run()
         self.click.assert_not_called()
         self.info.assert_called_once_with("未找到可购买的种子", "红茄种子")
-        self.send_key.assert_called_once_with("esc")
+        self.send_key.assert_called_once_with("esc", after_sleep=0.6)
 
     def test_ignored_card_click_retries_but_active_plus_blocks_checkout(self):
         t = self.task
@@ -300,10 +323,10 @@ class SeedShopTests(unittest.TestCase):
         first[715:950, 260:450] = self.empty[715:950, 260:450]
         one = paste(first, "quantity_one", 1640, 880)
         t.active_time = Mock(side_effect=range(0, 20, 2))
-        self.frames(self.empty, one, one)
+        self.frames(self.empty, self.empty, one, one)
         cart = {}
         with self.assertRaises(WaitFailedException):
-            t._add_seed(self.empty, TOMATO, "红茄种子", cart)
+            t._add_seed(TOMATO, "红茄种子", cart)
         self.assertFalse(cart)
         clicks = [c.args[0].center() for c in self.click.call_args_list]
         self.assertEqual(clicks[0], clicks[1])
@@ -323,8 +346,16 @@ class SeedShopTests(unittest.TestCase):
                 self.task._checkout(self.cart())
         self.click.assert_not_called()
 
-    def test_missing_receipt_never_retries_or_reports_success(self):
-        self.frames(self.batch, self.batch, self.empty)
+    def test_dropped_checkout_retries_until_receipt_without_replaying_an_old_cart(self):
+        self.frames(self.batch, self.batch, self.batch, self.receipt, self.batch)
+        self.task.active_time = Mock(side_effect=range(0, 30, 3))
+        self.task._checkout(self.cart())
+        self.assertEqual(self.click.call_count, 3)
+        self.info.assert_called_once()
+
+    def test_missing_receipt_never_retries_or_reports_success_after_cart_changes(self):
+        self.frames(self.batch, self.empty, self.batch)
+        self.task.active_time = Mock(side_effect=range(0, 30, 3))
         with self.assertRaisesRegex(WaitFailedException, "未确认到账"):
             self.task._checkout(self.cart())
         self.click.assert_called_once()

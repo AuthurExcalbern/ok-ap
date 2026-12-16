@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication
 from src.account import store as accounts
 from src.config import config
 from src.core.base_game_task import BaseGameTask
+from src.data.feature_list import FeatureList
 from src.data.home_orders import FOOD_PRIORITIES, ITEM_RECIPES
 from src.gui.account_config_tab import AccountConfigTab
 from src.gui.super_queue_tab import MemberDialog, SuperQueueTab
@@ -112,19 +113,25 @@ class HostCase(QueueFixture):
     def test_selection_checks_both_the_list_and_the_collapsed_account_field(self):
         task = DailyTask(self.executor, self.app)
         task.find_one = Mock(return_value="switch")
-        task.wait_feature = Mock(return_value="login")
+        task.is_loading_screen = Mock(return_value=False)
+        task._has_login_out_button = Mock(side_effect=lambda f: f == "accepted")
+        task.loop = Mock(
+            side_effect=[["switch", "row"], ["switch", "row", "collapsed"], ["switch", "row", "collapsed", "accepted"]]
+        )
+        task.active_time = Mock(side_effect=range(0, 200, 2))
         task.box_of_screen = Mock()
         task.click_at_box = Mock()
-        task.wait_ocr = Mock(side_effect=[["a", "b"], ["a"], [], ["a"], ["selected"]])
+        task.find_one.side_effect = lambda feature, frame, **_: None if frame == "accepted" else feature
+        task.ocr = Mock(side_effect=[["a", "b"], ["a"], [], [], ["a"], [], ["selected"]])
         self.assertFalse(task.login_flow("a.b"))
-        pattern = task.wait_ocr.call_args.kwargs["match"]
+        pattern = task.ocr.call_args.kwargs["match"]
         self.assertIsNone(pattern.search("axb"))
         self.assertIsNone(pattern.search("a.b2"))
         self.assertFalse(task.login_flow("a.b"))
-        self.assertNotIn("login", [args.args[0] for args in task.click_at_box.call_args_list])
+        self.assertNotIn(FeatureList.login_in, [args.args[0] for args in task.click_at_box.call_args_list])
         self.assertTrue(task.login_flow("13800001111"))
-        self.assertTrue(task.wait_ocr.call_args.kwargs["match"].fullmatch("138****1111"))
-        task.click_at_box.assert_called_with("login")
+        self.assertTrue(task.ocr.call_args.kwargs["match"].fullmatch("138****1111"))
+        task.click_at_box.assert_called_with(FeatureList.login_in)
 
     def test_rescan_that_covers_board_demand_preserves_fresh_snapshot(self):
         card = Order(ITEM, 1)

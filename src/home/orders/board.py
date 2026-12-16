@@ -33,24 +33,94 @@ class OrderBoard:
             return int(match[1])
         return None
 
-    def _wait_count(self, expected=None):
+    def _read_count(self):
         for frame in self.task.loop(6, raise_if_time_out=False):
-            if frame is None or not self.task._ui_page_appear_in_frame(page_home_order, frame):
-                continue
-            image = reference_frame(frame)
-            count = self._count(image)
-            if count is not None and (expected is None or count == expected):
+            if (
+                frame is not None
+                and self.task._ui_page_appear_in_frame(page_home_order, frame)
+                and (count := self._count(reference_frame(frame))) is not None
+            ):
                 return count
-            self.task.sleep(0.12)
-        raise HomeReadError(f"Could not confirm order count (expected {expected})")
+        raise HomeReadError("Could not read order count")
+
+    def _submit(self, card, remaining, pending):
+        """同一行可能共享材料。每次交单都在新帧核对数量、原卡和预留。"""
+        submitted = False
+        changed = False
+        retry_at = 0.0
+        order = None
+        original_icon = None
+        for current in self.task.loop(8, raise_if_time_out=False):
+            if current is None:
+                continue
+            if not self.task._ui_page_appear_in_frame(page_home_order, current):
+                changed |= submitted
+                continue
+            frame = reference_frame(current)
+            count = self._count(frame)
+            if submitted and count == remaining - 1:
+                return True, order, []
+            if count is None:
+                continue
+            if count != remaining:
+                raise HomeReadError("Order count changed unexpectedly")
+            if changed:
+                continue
+            visible = board_row(frame)
+            target = next(
+                (c for c in visible if c.x == card.x and abs(c.y - card.y) <= 3 and c.tier == card.tier), None
+            )
+            if target is None or not target.ready:
+                if not submitted:
+                    updated = list(self._orders(frame, [target])) if target and pending is None else []
+                    return False, None, updated
+                changed = True
+                continue
+            # The next order can slide into the same column before its total
+            # updates. A different product must never receive a retry.
+            x, y = target.x, target.y + 141
+            icon = frame[y - 24 : y + 24, x - 24 : x + 24]
+            if original_icon is not None and cv2.absdiff(original_icon, icon).mean() > 8:
+                changed = True
+                continue
+            if self.task.active_time() < retry_at:
+                continue
+            if pending is not None:
+                (label,) = recognize(self.task, [target.quantity(frame)])
+                amount = ratio(label)
+                if (
+                    not amount
+                    or (amount[0].isdecimal() and int(amount[0]) < amount[1])
+                    or not (item := target.identify(frame, amount[1]))
+                ):
+                    if submitted:
+                        continue
+                    return False, None, []
+                fresh = Order(item, amount[1])
+                if fresh not in pending or (order is not None and fresh != order):
+                    if submitted:
+                        break
+                    return False, None, []
+                order = fresh
+            if original_icon is None:
+                original_icon = icon.copy()
+            self.task.click(*target.button, after_sleep=0.8)
+            submitted = True
+            retry_at = self.task.active_time() + 0.6
+        raise HomeReadError(f"Could not confirm order count (expected {remaining - 1})")
 
     def _row(self, row, size, previous_y=None):
         previous = None
-        for frame in self.task.loop(3, raise_if_time_out=False):
-            if frame is None:
+        for frame in self.task.loop(5, raise_if_time_out=False):
+            if frame is None or not self.task._ui_page_appear_in_frame(page_home_order, frame):
+                previous = None
                 continue
             image = reference_frame(frame)
             cards = board_row(image)
+            if previous_y is not None and cards and abs(cards[0].y - previous_y) <= 3:
+                self.task.scroll_relative(0.665, 0.5, -15, after_sleep=0.45)
+                previous = None
+                continue
             # A partial scroll can still show four badges. Check the row's final position
             # and wait for the animation to stop before reading its quantity strips.
             if (
@@ -95,12 +165,10 @@ class OrderBoard:
             return BoardScan([], 0)
         if not self.task.ui_ensure(page_home_order):
             raise HomeReadError("Could not open the order board")
-        initial = remaining = self._wait_count()
+        initial = remaining = self._read_count()
         orders = []
         previous_y = None
         for offset in range(0, initial, 4):
-            if offset:
-                self.task.scroll_relative(0.665, 0.5, -15, after_sleep=0.22)
             image, cards = self._row(offset // 4, min(4, initial - offset), previous_y)
             previous_y = cards[0].y
             if pending is None:
@@ -108,40 +176,11 @@ class OrderBoard:
             for card in cards:
                 if not card.ready or (card.tier == 1 and (pending is not None or not ordinary)):
                     continue
-                # Another delivery in the row can spend the same stack.
-                current = self.task.next_frame()
-                if current is None or not self.task._ui_page_appear_in_frame(page_home_order, current):
-                    raise HomeReadError("Left the order board before delivery")
-                frame = reference_frame(current)
-                visible = board_row(frame)
-                ready = next(
-                    (
-                        c
-                        for c in visible
-                        if c.x == card.x and abs(c.y - card.y) <= 3 and c.tier == card.tier and c.ready
-                    ),
-                    None,
-                )
-                if ready is None:
-                    if card.tier > 1 and pending is None:
-                        updated = [c for c in visible if c.x == card.x and c.tier == card.tier and not c.ready]
-                        orders.extend(self._orders(frame, updated))
+                delivered, order, updated = self._submit(card, remaining, pending)
+                orders.extend(updated)
+                if not delivered:
                     continue
-                order = None
-                if pending is not None:
-                    (label,) = recognize(self.task, [ready.quantity(frame)])
-                    amount = ratio(label)
-                    if (
-                        not amount
-                        or (amount[0].isdecimal() and int(amount[0]) < amount[1])
-                        or not (item := ready.identify(frame, amount[1]))
-                    ):
-                        continue
-                    order = Order(item, amount[1])
-                    if order not in pending:
-                        continue
-                self.task.click(*ready.button, after_sleep=0.8)
-                remaining = self._wait_count(remaining - 1)
+                remaining -= 1
                 if pending is not None and order is not None:
                     pending.remove(order)
                     if on_delivery is not None:

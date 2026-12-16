@@ -8,6 +8,7 @@ from datetime import datetime
 import numpy as np
 from ok import TaskDisabledException
 
+from src.combat.team_manager import TeamManager
 from src.core.base_mixin.map_mixin import (
     MapArrivalTimeout,
     MapLocalizationError,
@@ -77,6 +78,7 @@ class PatrolScheduler:
         self._shiny_evidence: _ShinyScan | None = None
         self._shiny_confirmation = ShinyConfirmation()
         self._slot = 1
+        self._switch_requested_at = None
         self._speed = self.cruise_speed
         self._lifting_until = None
         self._arrived = False
@@ -599,10 +601,24 @@ class PatrolScheduler:
         sub = self._current_subroute()
         interval = sub.options.get("switch_interval", self.plan.options.get("switch_interval", self.switch_interval))
         now = self.task.active_time()
-        if interval > 0 and now >= self._next_switch:
-            self._next_switch = now + interval
-            self.task.send_key(str(self._slot), down_time=0.045)
-            self._slot = self._slot % 3 + 1
+        if interval <= 0 or now < self._next_switch:
+            return
+        visible, current, count = TeamManager.team_state(frame)
+        if not visible or count < 2:
+            return
+        if self._slot > count:
+            self._slot = 1
+        if current + 1 == self._slot:
+            self._slot = self._slot % count + 1
+            started = self._switch_requested_at
+            self._switch_requested_at = None
+            self._next_switch = (now if started is None else started) + interval
+            if now < self._next_switch:
+                return
+        # Do not advance the rotation until the HUD confirms the selected slot.
+        self.task.send_key(str(self._slot), down_time=0.045)
+        self._switch_requested_at = now
+        self._next_switch = now + min(0.6, interval)
 
     def on_point(self, index, point):
         """Called after arrival and the configured height change."""

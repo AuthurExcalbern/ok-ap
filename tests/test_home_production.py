@@ -15,7 +15,6 @@ from src.data.page import PageNotFoundError
 from src.home.buildings import BuildingNavigator
 from src.home.production import (
     QUALITY_SWITCH,
-    QUANTITY_ROW_Y,
     QUEUE_CAPACITY,
     RECIPE_TAB_FEATURES,
     BatchUnconfirmed,
@@ -65,7 +64,7 @@ class ProductionPanelTests(unittest.TestCase):
         ):
             with self.subTest(target=target, initial=frames[0]):
                 self.task.click.reset_mock()
-                self.task.loop = Mock(side_effect=frames)
+                self.task.loop = Mock(return_value=[frames[0][0], *[view[-1] for view in frames[1:]]])
                 panel._words = Mock(side_effect=lambda frame, region: frame if region == QUALITY_SWITCH else [])
                 panel.refresh_quality(HOME_RECIPES["golden_wheat_bread"], target)
                 self.assertEqual(self.task.click.call_args_list, clicks)
@@ -77,12 +76,15 @@ class ProductionPanelTests(unittest.TestCase):
         stronger = Box(688, 350, 52, 40, confidence=0.96)
         panel._words = Mock(side_effect=AssertionError("Recipe locations must not use OCR"))
         self.task.click_box = Mock()
-        panel.wait_view = Mock(side_effect=[HomeReadError("Different recipe"), frame])
+        panel.on_building = Mock(return_value=True)
+        panel.on_recipe = Mock(side_effect=[False, False, False, True])
+        self.task.loop = Mock(side_effect=[[frame, frame], [frame, frame]])
         with patch("src.home.production.find_recipe_cards", return_value=[stronger, weaker]) as find:
             self.assertIs(panel._select_visible_recipe(frame, HOME_RECIPES["small_popo_cake"]), frame)
-        find.assert_called_once_with(frame, HOME_RECIPES["small_popo_cake"], HomeBuilding.COOKING_SHOP)
+        find.assert_called_with(frame, HOME_RECIPES["small_popo_cake"], HomeBuilding.COOKING_SHOP)
         self.assertEqual(
-            self.task.click_box.call_args_list, [call(stronger, after_sleep=0), call(weaker, after_sleep=0)]
+            self.task.click_box.call_args_list,
+            [call(stronger, after_sleep=0.45)] * 2 + [call(weaker, after_sleep=0.45)],
         )
 
     def test_cooking_searches_the_open_page_before_looking_for_the_all_tab(self):
@@ -90,9 +92,12 @@ class ProductionPanelTests(unittest.TestCase):
         recipe = HOME_RECIPES["wheat_and_thigh_layers"]
         initial, all_recipes, selected = np.zeros((1080, 1920, 3), dtype=np.uint8), object(), object()
         tab = Box(688, 165, 32, 34)
-        all_click = call(704 / 1920, 182 / 1080, after_sleep=0.45)
+        all_click = call(tab, after_sleep=0.45)
         panel.on_recipe = Mock(return_value=False)
-        self.task.find_one = Mock(return_value=tab)
+        self.task.find_one = Mock(side_effect=[None, tab, tab])
+        self.task.loop = Mock(return_value=[initial, all_recipes])
+        self.task.click_box = Mock()
+        panel.on_building = Mock(return_value=True)
         panel._words = Mock(side_effect=AssertionError("Tab locations must not use OCR"))
         self.task.click = Mock()
         panel.next_frame = Mock(return_value=all_recipes)
@@ -105,14 +110,15 @@ class ProductionPanelTests(unittest.TestCase):
         panel._search_recipe_panel.reset_mock()
         panel._search_recipe_panel.side_effect = [None, selected]
         self.assertIs(panel.open_recipe(initial, recipe), selected)
-        self.assertEqual(self.task.find_one.call_args.args, (RECIPE_TAB_FEATURES["all_recipes"],))
-        self.assertEqual(self.task.click.call_args_list, [all_click])
+        self.assertEqual(self.task.find_one.call_args.args, (RECIPE_TAB_FEATURES["all_recipes"][1:],))
+        self.assertEqual(self.task.click_box.call_args_list, [all_click])
         self.assertEqual(
             panel._search_recipe_panel.call_args_list,
             [call(initial, recipe, selection_checked=True), call(all_recipes, recipe)],
         )
 
-        self.task.click.reset_mock()
+        self.task.click_box.reset_mock()
+        self.task.find_one.side_effect = None
         self.task.find_one.return_value = None
         panel._search_recipe_panel.side_effect = [None]
         with self.assertRaisesRegex(RecipeNotFoundError, "all_recipes"):
@@ -136,14 +142,15 @@ class ProductionPanelTests(unittest.TestCase):
                 panel = self.building(building)
                 panel.on_recipe = Mock(return_value=False)
                 panel._select_visible_recipe = Mock(return_value=None)
-                panel.next_frame = Mock(side_effect=[last, middle, first, first.copy(), first, last, last.copy()])
+                panel.on_building = Mock(return_value=True)
+                self.task.loop = Mock(side_effect=[[last, middle] + [first] * 4, [first] + [last] * 4])
                 self.task.scroll_relative = Mock()
 
                 self.assertEqual(building.has_recipe_tabs, tabbed)
                 self.assertIsNone(panel._search_recipe_panel(initial, HOME_RECIPES[recipe_key]))
                 up = call(0.46, 0.49, 90, after_sleep=0.35)
                 down = call(0.46, 0.49, page_scroll, after_sleep=0.30)
-                self.assertEqual(self.task.scroll_relative.call_args_list, [up, up, up, down, down])
+                self.assertEqual(self.task.scroll_relative.call_args_list, [up] * 5 + [down] * 4)
                 self.assertEqual(panel._select_visible_recipe.call_count, 3)
                 self.assertIs(panel._select_visible_recipe.call_args.args[0], last)
 
@@ -202,11 +209,30 @@ class ProductionPanelTests(unittest.TestCase):
         panel.has_red_ingredient_count = Mock(return_value=False)
         panel.count_idle_slots = Mock(return_value=3)
         panel.slot_quantity = Mock(return_value=2)
-        panel._wait_quantity_preview = Mock(return_value=(object(), 2))
+        panel._quantity_preview = Mock(return_value=(object(), 2))
         with self.assertRaises(BatchUnconfirmed):
             panel.start_batch(HOME_RECIPES[ORNAMENT], 2)
         self.assertEqual(self.task.click.call_args_list.count(call(0.820, 0.839)), 1)
         panel.slot_quantity.assert_not_called()
+
+    def test_lost_start_reuses_one_pending_record_and_stops_on_first_queue_change(self):
+        panel = self.worker
+        self.task.loop = Mock(return_value=[3, 3, 3, 3, 2, 3, 3, 2, 2])
+        self.task.active_time = Mock(side_effect=range(0, 90, 3))
+        self.task.click = Mock()
+        self.task.sleep = Mock()
+        panel._quantity_preview = Mock(return_value=(3, 1))
+        panel.on_building = Mock(return_value=True)
+        panel.on_recipe = Mock(return_value=True)
+        panel.has_red_ingredient_count = Mock(return_value=False)
+        panel._quantity = Mock(return_value=1)
+        panel.count_idle_slots = Mock(side_effect=lambda frame: frame)
+        panel.slot_quantity = Mock(return_value=1)
+        pending = Mock()
+        batch = panel.start_batch(HOME_RECIPES[ORNAMENT], 1, before_start=pending)
+        pending.assert_called_once_with(1)
+        self.assertEqual(batch.quantity, 1)
+        self.assertEqual(self.task.click.call_count, 3)
 
     def test_new_batch_reads_only_the_newly_occupied_slot(self):
         panel = self.building(HomeBuilding.MILL)
@@ -214,7 +240,7 @@ class ProductionPanelTests(unittest.TestCase):
         panel._require_building = Mock()
         panel.count_idle_slots = Mock(side_effect=[3, 3, 2, 2])
         panel.slot_quantity = Mock(return_value=1)
-        panel._wait_quantity_preview = Mock(return_value=(preview, 1))
+        panel._quantity_preview = Mock(return_value=(preview, 1))
         self.task.loop = Mock(return_value=[unchanged, transitioning, stable])
         self.task.sleep = Mock()
         self.task.click = Mock()
@@ -226,9 +252,15 @@ class ProductionPanelTests(unittest.TestCase):
         panel = self.worker
         self.task.click = Mock()
         self.task.send_key = Mock()
-        panel._wait_quantity_preview = Mock(return_value=(object(), 1))
+        panel._quantity_preview = Mock(return_value=(object(), 1))
         panel.count_idle_slots = Mock(return_value=2)
-        panel.wait_queue = Mock(side_effect=TaskDisabledException())
+        panel.on_building = Mock(return_value=True)
+
+        def cancel():
+            raise TaskDisabledException()
+            yield
+
+        self.task.loop = Mock(return_value=cancel())
         with self.assertRaises(TaskDisabledException):
             panel.start_batch(HOME_RECIPES[ORNAMENT], 1)
         self.assertEqual(self.task.click.call_args_list.count(call(0.820, 0.839)), 1)
@@ -247,17 +279,22 @@ class ProductionPanelTests(unittest.TestCase):
                 panel.on_recipe = Mock(return_value=False)
                 panel._search_recipe_panel = Mock(return_value=None)
                 panel.next_frame = Mock(return_value=tab_frame)
-                self.task.find_one = Mock(return_value=Box(898, 165, 36, 34))
+                button = Box(898, 165, 36, 34)
+                self.task.find_one = Mock(side_effect=[None, button, button])
+                self.task.loop = Mock(return_value=[initial, tab_frame])
+                panel.on_building = Mock(return_value=True)
+                self.task.click_box = Mock()
                 panel._words = Mock(side_effect=AssertionError("Tab locations must not use OCR"))
                 self.task.click = Mock()
                 with self.assertRaises(RecipeNotFoundError):
                     panel.open_recipe(initial, recipe)
-                self.task.click.assert_called_once_with(916 / 1920, 182 / 1080, after_sleep=0.45)
-                self.assertEqual(self.task.find_one.call_args.args, (RECIPE_TAB_FEATURES[tab],))
+                self.task.click_box.assert_called_once_with(button, after_sleep=0.45)
+                self.assertEqual(self.task.find_one.call_args.args, (RECIPE_TAB_FEATURES[tab][1:],))
                 panel._search_recipe_panel.assert_called_once_with(tab_frame, recipe)
 
+                self.task.find_one.side_effect = None
                 self.task.find_one.return_value = None
-                self.task.click.reset_mock()
+                self.task.click_box.reset_mock()
                 panel._search_recipe_panel.reset_mock()
                 with self.assertRaises(RecipeNotFoundError):
                     panel.open_recipe(initial, recipe)
@@ -281,7 +318,7 @@ class ProductionPanelTests(unittest.TestCase):
 
     def test_missing_screenshot_is_a_production_read_error(self):
         panel = self.worker
-        self.task.next_frame = Mock(return_value=None)
+        self.task.loop = Mock(return_value=[None, None])
         scroll = Mock()
         with self.assertRaisesRegex(HomeReadError, "Screenshot timed out"):
             next(panel._scroll_views((0, 0, 1, 1), scroll, 1))
@@ -290,22 +327,23 @@ class ProductionPanelTests(unittest.TestCase):
     def test_batch_rechecks_transient_queue_reads_before_clicking_start(self):
         panel = self.worker
         preview, retry = object(), object()
-        self.task.loop = Mock(return_value=[retry])
+        self.task.loop = Mock(return_value=[retry, object(), object()])
+        panel.on_building = Mock(return_value=True)
         self.task.sleep = Mock()
         self.task.click = Mock()
         self.task.send_key = Mock()
-        panel._wait_quantity_preview = Mock(return_value=(preview, 3))
+        panel._quantity_preview = Mock(return_value=(preview, 3))
         panel._quantity = Mock(return_value=3)
         panel.on_recipe = Mock(return_value=True)
         panel.has_red_ingredient_count = Mock(return_value=False)
-        panel.count_idle_slots = Mock(side_effect=[HomeReadError("Could not read an occupied queue slot"), 2])
-        panel.wait_queue = Mock()
+        panel.count_idle_slots = Mock(side_effect=[HomeReadError("Could not read an occupied queue slot"), 2, 1, 1])
+        panel.slot_quantity = Mock(return_value=3)
         result = panel.start_batch(HOME_RECIPES[ORNAMENT], 3, selection_ok=lambda f: f is retry)
         self.assertEqual((result.quantity, result.slot), (3, 2))
         self.task.loop.assert_called_once()
-        self.assertEqual(panel.count_idle_slots.call_args_list, [call(preview), call(retry)])
-        self.assertEqual(self.task.click.call_args_list, [call(0.765, QUANTITY_ROW_Y), call(0.820, 0.839)])
-        panel.wait_queue.assert_called_once()
+        self.assertEqual(panel.count_idle_slots.call_args_list[:2], [call(preview), call(retry)])
+        self.task.click.assert_called_once_with(0.820, 0.839)
+        panel.slot_quantity.assert_called_once()
 
     def test_queue_retry_cannot_start_a_batch_when_the_preview_quantity_changes(self):
         panel = self.worker
@@ -314,27 +352,44 @@ class ProductionPanelTests(unittest.TestCase):
         self.task.sleep = Mock()
         self.task.click = Mock()
         self.task.send_key = Mock()
-        panel._wait_quantity_preview = Mock(return_value=(preview, 3))
+        panel._quantity_preview = Mock(return_value=(preview, 3))
         panel._quantity = Mock(return_value=2)
         panel.on_recipe = Mock(return_value=True)
         panel.has_red_ingredient_count = Mock(return_value=False)
         panel.count_idle_slots = Mock(side_effect=HomeReadError("Could not read an occupied queue slot"))
-        panel.wait_queue = Mock()
+        panel.on_building = Mock(return_value=True)
 
         with self.assertRaisesRegex(HomeReadError, "same production quantity"):
             panel.start_batch(HOME_RECIPES[ORNAMENT], 3)
         panel.count_idle_slots.assert_called_once_with(preview)
-        self.task.click.assert_called_once_with(0.765, QUANTITY_ROW_Y)
-        panel.wait_queue.assert_not_called()
+        self.task.click.assert_not_called()
 
     def test_quantity_preview_waits_for_quantity_and_red_counts_to_settle(self):
         panel = self.worker
         frames = [(9, False), (3, True), (3, False), (3, False)]
         self.task.loop = Mock(return_value=frames)
         self.task.sleep = Mock()
+        self.task.click = Mock()
+        self.task.send_key = Mock()
         panel._quantity = lambda frame: frame[0]
         panel.has_red_ingredient_count = lambda frame: frame[1]
-        self.assertEqual(panel._wait_quantity_preview(lambda _frame: True, limit=3), (frames[-1], 3))
+        self.assertEqual(panel._quantity_preview(lambda _frame: True, limit=3), (frames[-1], 3))
+
+    def test_partial_or_unchanged_input_is_never_treated_as_a_capped_batch(self):
+        panel = self.worker
+        self.task.sleep = Mock()
+        self.task.click = Mock()
+        self.task.send_key = Mock()
+        panel.has_red_ingredient_count = Mock(return_value=False)
+        panel._quantity = lambda frame: frame
+        self.task.active_time = Mock(side_effect=[0, 0, 0.2, 1, 1, 1.1, 2, 2, 2.1, 3, 3])
+        self.task.loop = Mock(return_value=[1, 1, 1, 2, 2, 2, 2, 12, 12])
+        self.assertEqual(panel._quantity_preview(lambda _: True, 12), (12, 12))
+        self.assertEqual([c.args[0] for c in self.task.send_key.call_args_list], ["1", "2", "enter"] * 4)
+        self.task.active_time = Mock(return_value=0.0)
+        self.task.loop = Mock(return_value=[3] * 10)
+        with self.assertRaises(HomeReadError):
+            panel._quantity_preview(lambda _: True, 5)
 
     def test_red_counts_confirm_shortage_without_reading_or_changing_quantity(self):
         panel = self.worker
@@ -343,7 +398,7 @@ class ProductionPanelTests(unittest.TestCase):
         self.task.sleep = Mock()
         panel.has_red_ingredient_count = Mock(return_value=True)
         panel._quantity = Mock(side_effect=AssertionError("Red counts are sufficient evidence of a shortage"))
-        self.assertEqual(panel._wait_quantity_preview(lambda _frame: True), (frame, 0))
+        self.assertEqual(panel._quantity_preview(lambda _frame: True), (frame, 0))
         panel._quantity.assert_not_called()
 
     def test_red_ingredient_count_is_detected_in_the_actual_cooking_panel(self):
@@ -434,14 +489,14 @@ class ProductionScreenTest(unittest.TestCase):
         # The title and icon can appear before the dark start button is drawn.
         frame[900:930, 1300:1600] = 230
         self.task.next_frame = Mock(return_value=frame)
-        self.task.loop = Mock(return_value=[None, cv2.imread("ok_templates/home_buildings_idle.png")])
+        self.task.loop = Mock(return_value=[frame, None, cv2.imread("ok_templates/home_buildings_idle.png")])
         self.task.send_key = Mock()
         self.task.ui_ensure = Mock(return_value=True)
 
         self.assertTrue(self.building(HomeBuilding.FURNACE).on_building(frame))
         self.assertFalse(panel.on_building(frame))
         panel.nav.ensure_list()
-        self.task.send_key.assert_called_once_with("esc", after_sleep=0)
+        self.task.send_key.assert_called_once_with("esc", after_sleep=0.6)
         self.task.ui_ensure.assert_not_called()
 
         self.task.next_frame.return_value = cv2.imread("ok_templates/home_buildings_idle.png")
@@ -455,14 +510,14 @@ class ProductionScreenTest(unittest.TestCase):
         panel = self.building(HomeBuilding.WORKSHOP)
         frame = fixture_frame("ja_furnace.jpg", 60, 149)
         self.task.next_frame = Mock(return_value=frame)
-        self.task.loop = Mock(return_value=[None, cv2.imread("ok_templates/home_buildings_idle.png")])
+        self.task.loop = Mock(return_value=[frame, None, cv2.imread("ok_templates/home_buildings_idle.png")])
         self.task.send_key = Mock()
         self.task.ui_ensure = Mock(return_value=True)
 
         self.assertTrue(panel.nav.queue_visible(frame))
         panel.nav.ensure_list()
 
-        self.task.send_key.assert_called_once_with("esc", after_sleep=0)
+        self.task.send_key.assert_called_once_with("esc", after_sleep=0.6)
         self.task.ui_ensure.assert_not_called()
 
     def test_furnace_recipes_use_the_first_card_row_without_a_tab(self):
@@ -472,15 +527,15 @@ class ProductionScreenTest(unittest.TestCase):
         self.task.ocr = Mock(side_effect=AssertionError("Recipe verification must not use OCR"))
         self.task.click_box = Mock()
         self.task.scroll_relative = Mock()
-        panel.wait_view = Mock(return_value=frame)
+        self.task.loop = Mock(return_value=[frame, frame])
 
         self.assertTrue(panel.on_building(frame))
         self.assertFalse(self.building(HomeBuilding.WORKSHOP).on_building(frame))
         self.assertTrue(panel.on_recipe(frame, HOME_RECIPES["wind_copper_ingot"]))
         self.assertFalse(panel.on_recipe(frame, HOME_RECIPES["dust_stone_brick"]))
-        panel.on_recipe = Mock(wraps=panel.on_recipe)
+        panel.on_recipe = Mock(side_effect=[False, False, True])
         self.assertIs(panel.open_recipe(frame, HOME_RECIPES["charcoal"]), frame)
-        panel.on_recipe.assert_called_once_with(frame, HOME_RECIPES["charcoal"])
+        panel.on_recipe.assert_called_with(frame, HOME_RECIPES["charcoal"])
         self.task.click_box.assert_called_once()
         card = self.task.click_box.call_args.args[0]
         self.assertLess(card.center()[1] / 1080, 0.242)

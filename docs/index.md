@@ -366,7 +366,7 @@ Python 代码。导入他人路线时，请先检查 `meta.py` 及其导入的�
 
 - [从源码运行 / 快速上手](dev/quickstart.md)
 - [开发指南](dev/development.md)
-- [Action 生命周期参考](dev/action_lifecycle.md)
+- [截图状态循环参考](dev/screen_loops.md)
 - [祖赞卡之梯算法与判定分析](dev/jenga_judgment.md)
 
 ## 项目结构
@@ -380,7 +380,7 @@ Python 代码。导入他人路线时，请先检查 `meta.py` 及其导入的�
 │   ├── core/
 │   │   ├── base_game_task.py   任务通用基类（self.loop、暂停感知、配置迁移）
 │   │   ├── base_mixin/         通用能力 mixin（RuntimeMixin、FrameworkOverrideMixin）
-│   │   ├── detector/           Action 生命周期识别层（Hit / Detector 统一判据）
+│   │   ├── detector/           单帧识别层（Hit / Detector 统一判据）
 │   │   ├── config_migration.py 配置键迁移工具
 │   │   ├── game_window.py      按 exe + 窗口类名定位游戏窗口
 │   │   └── sequence_parser.py  逗号分隔配置串解析

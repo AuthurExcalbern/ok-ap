@@ -42,14 +42,11 @@ from src.data.lang import get_lang_accessor
 from src.home.buildings import BuildingNavigator
 from src.home.forge import (
     FORGE_MAX_POS,
-    FORGE_MIN_POS,
     FORGE_PLUS_POS,
     FORGE_SCROLL_POS,
     FORGE_SCROLL_ROW_TICKS,
     FORGE_SCROLL_TOP_TICKS,
     FORGE_START_POS,
-    PICKER_CLOSE_POS,
-    PICKER_USE_POS,
     ForgePanel,
     ForgeRecipeLockedError,
     ForgeRunner,
@@ -58,7 +55,13 @@ from src.home.forge import (
 )
 from src.home.inventory import HomeInventory
 from src.home.planner import Order
-from src.home.production import QUEUE_CAPACITY, BatchUnconfirmed, InsufficientMaterials
+from src.home.production import (
+    PICKER_CLOSE_POS,
+    PICKER_USE_POS,
+    QUEUE_CAPACITY,
+    BatchUnconfirmed,
+    InsufficientMaterials,
+)
 from src.home.reading import HomeReadError
 from src.home.scheduler import TerminalRunner
 from src.home.terminal import (
@@ -586,7 +589,7 @@ class ForgeAutomationTests(unittest.TestCase):
         # Starts on equipment slot 1 -> _wait(33, select=True) clicks (187, 258) to leave equip tab -> settles on tab 33
         self._replay_frames([equip_open, equip_open, ordinary_mat, ordinary_mat, ordinary_mat, ordinary_mat])
         bag = HomeInventory(self.task)
-        with patch.object(bag, "_read_tab") as read_tab_mock:
+        with patch.object(bag, "_read_tab") as read_tab_mock, patch.object(bag, "_close_backpack"):
             bag.scan(items=[300000])
         read_tab_mock.assert_called_once()
         self.assertEqual(read_tab_mock.call_args.args[0], 33)
@@ -610,7 +613,7 @@ class ForgeAutomationTests(unittest.TestCase):
         self._replay_frames(
             [
                 ordinary_mat,  # _open() sees active_tab==33
-                ordinary_mat,  # _wait_equip_tab(1, select=True) clicks (187, 463)
+                ordinary_mat,  # _equipment_frame(1, select=True) clicks (187, 463)
                 page1,
                 page1,
                 page1,
@@ -621,6 +624,7 @@ class ForgeAutomationTests(unittest.TestCase):
                 page2,
                 page2,
                 page2,  # settled >= 0.18s on slot 1 page 2 after scroll
+                page2,
                 menu_settled,  # _close_backpack() sees page_menu settled
             ]
         )
@@ -631,7 +635,8 @@ class ForgeAutomationTests(unittest.TestCase):
         self.assertEqual(len(self.scrolls), 1)
         self.assertIn(self.scrolls[0][2], (-19, -20))
         self.scroll_relative_mock.assert_called_once_with(0.42, 0.65, -20, after_sleep=0.19)
-        self.send_key_mock.assert_called_once_with("esc", after_sleep=0.25)
+        # Two unchanged backpack frames simulate missed Esc presses before the menu appears.
+        self.assertEqual(self.send_key_mock.call_args_list, [call("esc", after_sleep=0.4)] * 3)
 
     def test_building_navigator_ensure_list_closes_forge_detail_when_queue_occluded(self) -> None:
         forge_sprite = cv2.imread(str(ROOT / "tests/fixtures/home_buildings/forge.png"))
@@ -646,7 +651,7 @@ class ForgeAutomationTests(unittest.TestCase):
         self.nav.ensure_list()
         self.nav.close.assert_called_once_with()
 
-    def test_wait_queue_settled_ignores_slide_in_and_delayed_basket_fade_in(self) -> None:
+    def test_read_queue_ignores_slide_in_and_delayed_basket_fade_in(self) -> None:
         f0, f1, f2 = (np.zeros((10, 10, 3), np.uint8) for _ in range(3))
         states = {id(f0): (1, 0), id(f1): (2, 1), id(f2): (2, 2)}
         self._replay_frames([f0, f1, f2, f2, f2])
@@ -654,7 +659,7 @@ class ForgeAutomationTests(unittest.TestCase):
         self.panel.count_idle_slots = Mock(side_effect=lambda f: states[id(f)][0])
         self.panel.count_claim_baskets = Mock(side_effect=lambda f: states[id(f)][1])
 
-        settled, idle, baskets = self.panel.wait_queue_settled()
+        settled, idle, baskets = self.panel.read_queue()
         self.assertIs(settled, f2)
         self.assertEqual((idle, baskets), (2, 2))
 
@@ -684,7 +689,7 @@ class ForgeAutomationTests(unittest.TestCase):
         self.panel.on_building = Mock(return_value=True)
         target_locked: ForgingRecipe = FORGING_RECIPES["hill_thicket_frontier_4"]
 
-        self._replay_frames([locked, locked])
+        self._replay_frames([unlocked, locked, locked])
         with self.assertRaises(ForgeRecipeLockedError):
             self.panel.open_recipe(unlocked, target_locked)
 
@@ -698,7 +703,7 @@ class ForgeAutomationTests(unittest.TestCase):
         changfeng = _paste_fixture("detail_changfeng_4.webp", 965, 268)
         diff_blank = np.full((1080, 1920, 3), 220, np.uint8)
         diff_blank[200:320, 420:540] = 90
-        self._replay_frames([blank_grid, blank_grid, diff_blank, grid_top, changfeng])
+        self._replay_frames([blank_grid] * 4 + [diff_blank, grid_top, grid_top, changfeng])
         selected = self.panel.open_recipe(blank_grid, FORGING_RECIPES["gale_guard_4"])
         self.assertIs(selected, changfeng)
         self.assertIn((FORGE_SCROLL_POS[0], FORGE_SCROLL_POS[1], FORGE_SCROLL_TOP_TICKS), self.scrolls)
@@ -722,7 +727,7 @@ class ForgeAutomationTests(unittest.TestCase):
 
         self.assertTrue(runner._enter_forge(self.panel))
         runner.nav.scroll.assert_called_once_with(down=True)
-        runner.nav.open.assert_called_once_with(HomeBuilding.FORGE, target_box, retry=True)
+        runner.nav.open.assert_called_once_with(HomeBuilding.FORGE, target_box)
 
         # Reused mid-list view: scans down to boundary first, then rewinds to top and finds FORGE on page 0.
         runner.nav.list_visible = Mock(return_value=True)
@@ -732,7 +737,7 @@ class ForgeAutomationTests(unittest.TestCase):
 
         self.assertTrue(runner._enter_forge(self.panel))
         self.assertEqual(runner.nav.scroll.call_args_list, [call(down=True), call(down=False)])
-        runner.nav.open.assert_called_once_with(HomeBuilding.FORGE, target_box, retry=True)
+        runner.nav.open.assert_called_once_with(HomeBuilding.FORGE, target_box)
 
     def test_ensure_materials_substitutes_alternative_and_closes_picker_when_all_depleted(self) -> None:
         recipe = FORGING_RECIPES["blazing_flame_guard_4"]
@@ -747,7 +752,7 @@ class ForgeAutomationTests(unittest.TestCase):
 
         self.panel.on_building = Mock(return_value=True)
         self.panel.read_quantity = Mock(return_value=1)
-        self._replay_frames([picker_initial, picker_switched, clean_detail])
+        self._replay_frames([red_detail, picker_initial, picker_initial, picker_switched, clean_detail])
 
         updated = self.panel.ensure_materials(red_detail, recipe)
         self.assertIs(updated, clean_detail)
@@ -764,17 +769,17 @@ class ForgeAutomationTests(unittest.TestCase):
         picker_all_red = picker_initial.copy()
         _draw_red_ratio(picker_all_red, 953 / 1920, 489 / 1080)
         _draw_red_ratio(picker_all_red, 1101 / 1920, 489 / 1080)
-        self._replay_frames([picker_all_red, red_detail])
+        self._replay_frames([red_detail, picker_all_red, picker_all_red, red_detail])
         with self.assertRaises(InsufficientMaterials):
             self.panel.ensure_materials(red_detail, recipe)
         self.assertIn((round(PICKER_CLOSE_POS[0], 4), round(PICKER_CLOSE_POS[1], 4)), self.clicks)
 
-    def test_start_batch_quantity_modes_and_never_repeats_start_on_unconfirmed_queue(self) -> None:
+    def test_start_batch_corrects_quantity_and_retries_only_on_intact_preview(self) -> None:
         recipe = FORGING_RECIPES["blazing_flame_guard_4"]
         detail = _paste_fixture("detail_lieyan_4_max4.webp", 965, 268)
         self.panel.on_building = Mock(return_value=True)
 
-        self.panel.read_quantity = Mock(return_value=2)
+        self.panel.read_quantity = Mock(side_effect=[1, 2, 2])
         self.panel.count_idle_slots = Mock(side_effect=[4, 4, 2, 2, 2])
         self.panel.count_claim_baskets = Mock(return_value=0)
         self._replay_frames([detail] * 8)
@@ -784,14 +789,13 @@ class ForgeAutomationTests(unittest.TestCase):
         self.assertEqual(
             self.clicks,
             [
-                (round(FORGE_MIN_POS[0], 4), round(FORGE_MIN_POS[1], 4)),
                 (round(FORGE_PLUS_POS[0], 4), round(FORGE_PLUS_POS[1], 4)),
                 (round(FORGE_START_POS[0], 4), round(FORGE_START_POS[1], 4)),
             ],
         )
 
         self.clicks.clear()
-        self.panel.read_quantity = Mock(return_value=4)
+        self.panel.read_quantity = Mock(side_effect=[1] + [4] * 100)
         self.panel.count_idle_slots = Mock(return_value=4)
         self._replay_frames([detail] * 80)
 
@@ -801,7 +805,7 @@ class ForgeAutomationTests(unittest.TestCase):
         start_coord = (round(FORGE_START_POS[0], 4), round(FORGE_START_POS[1], 4))
         max_coord = (round(FORGE_MAX_POS[0], 4), round(FORGE_MAX_POS[1], 4))
         self.assertEqual(self.clicks[0], max_coord)
-        self.assertEqual(self.clicks.count(start_coord), 1)
+        self.assertGreater(self.clicks.count(start_coord), 1)
 
     def test_runner_initial_claim_home_and_count_completes_without_entering_forge(self) -> None:
         target_equip = EQUIPMENT_TARGETS["equip_50144"]  # 无瑕重刃
@@ -894,7 +898,7 @@ class ForgeAutomationTests(unittest.TestCase):
         with (
             patch("src.home.forge.claim_home") as claim_busy_mock,
             patch.object(HomeInventory, "count_equipment", return_value=0),
-            patch.object(ForgePanel, "wait_queue_settled", return_value=(dummy, 0, 1)),
+            patch.object(ForgePanel, "read_queue", return_value=(dummy, 0, 1)),
             patch.object(ForgePanel, "start_batch") as start_busy_mock,
         ):
             busy_res = runner.run(target_equip, 1)
@@ -943,9 +947,9 @@ class ForgeAutomationTests(unittest.TestCase):
             return 4
 
         # Queue readings across Wave 1 & Wave 2:
-        # Wave 1 enter: wait_queue_settled -> (3, 0) [3 frames]
+        # Wave 1 enter: read_queue -> (3, 0) [3 frames]
         # Wave 1 observe after half sleep: first poll (1, 2) [not all done: 1+2=3<4], next poll (1, 3) + settle [4 frames]
-        # Wave 2 enter: wait_queue_settled -> (4, 0) [3 frames]
+        # Wave 2 enter: read_queue -> (4, 0) [3 frames]
         # Wave 2 observe after half sleep: Kibo accelerated, immediately (0, 4) + settle [4 frames]
         queue_pairs = iter([(3, 0)] * 3 + [(1, 2)] + [(1, 3)] * 4 + [(4, 0)] * 3 + [(0, 4)] * 4)
         current_pair = (0, 4)
@@ -1014,7 +1018,7 @@ class ForgeAutomationTests(unittest.TestCase):
         with (
             patch("src.home.forge.claim_home"),
             patch.object(HomeInventory, "count_equipment", side_effect=[0, 1]),
-            patch.object(ForgePanel, "wait_queue_settled", side_effect=[(dummy, 4, 0), (dummy, 0, 4)]),
+            patch.object(ForgePanel, "read_queue", side_effect=[(dummy, 4, 0), (dummy, 0, 4)]),
             patch.object(ForgePanel, "on_building", return_value=True),
             patch.object(ForgePanel, "count_idle_slots", return_value=0),
             patch.object(ForgePanel, "count_claim_baskets", return_value=4),
@@ -1048,7 +1052,7 @@ class ForgeAutomationTests(unittest.TestCase):
             switch.assert_called_once_with(recipe, 1, 2)
         # A delayed UI change back to the reserved stack must prevent the click.
         with (
-            patch.object(self.panel, "_wait_quantity_preview", return_value=(frame, 2)),
+            patch.object(self.panel, "_quantity_preview", return_value=(frame, 2)),
             patch.object(self.panel, "count_idle_slots", return_value=4),
             self.assertRaises(InsufficientMaterials),
         ):
@@ -1072,7 +1076,7 @@ class ForgeAutomationTests(unittest.TestCase):
         with (
             patch("src.home.forge.claim_home"),
             patch.object(HomeInventory, "count_equipment", return_value=0),
-            patch.object(ForgePanel, "wait_queue_settled", return_value=(dummy, 4, 0)),
+            patch.object(ForgePanel, "read_queue", return_value=(dummy, 4, 0)),
             patch.object(ForgePanel, "open_recipe", side_effect=open_only_tier2),
             patch.object(ForgePanel, "ensure_materials", side_effect=InsufficientMaterials("No topaz")),
             patch.object(ForgePanel, "start_batch") as start_mock,
@@ -1088,7 +1092,7 @@ class ForgeAutomationTests(unittest.TestCase):
         with (
             patch("src.home.forge.claim_home"),
             patch.object(HomeInventory, "count_equipment", return_value=0),
-            patch.object(ForgePanel, "wait_queue_settled", return_value=(dummy, 4, 0)),
+            patch.object(ForgePanel, "read_queue", return_value=(dummy, 4, 0)),
             patch.object(ForgePanel, "open_recipe", side_effect=ForgeRecipeLockedError("Locked")),
             patch.object(ForgePanel, "start_batch") as start_mock_2,
         ):
@@ -1109,16 +1113,14 @@ class ForgeAutomationTests(unittest.TestCase):
 
         runner = ForgeRunner(self.task)
         runner.nav.close = Mock()
+        runner.nav.leave_list = Mock()
         ui_ensure_mock = Mock(return_value=True)
         self.task.ui_ensure = ui_ensure_mock
 
         runner._leave_forge(self.panel)
         runner.nav.close.assert_called_once_with()
         ui_ensure_mock.assert_called_once()
-        self.assertEqual(
-            [call("esc", after_sleep=0.25)],
-            self.send_key_mock.call_args_list,
-        )
+        runner.nav.leave_list.assert_called_once_with()
 
 
 class TerminalEquipmentBackendTests(unittest.TestCase):
@@ -1138,7 +1140,7 @@ class TerminalEquipmentBackendTests(unittest.TestCase):
         self.enter = self.enterContext(patch.object(ForgeRunner, "_enter_forge", return_value=True))
         self.leave = self.enterContext(patch.object(ForgeRunner, "_leave_forge"))
         self.observe = self.enterContext(patch.object(ForgeRunner, "_observe_wave_on_forge"))
-        self.queue = self.enterContext(patch.object(ForgePanel, "wait_queue_settled", return_value=(None, 4, 0)))
+        self.queue = self.enterContext(patch.object(ForgePanel, "read_queue", return_value=(None, 4, 0)))
         self.enterContext(patch.object(ForgePanel, "open_recipe"))
         self.materials = self.enterContext(patch.object(ForgePanel, "ensure_materials"))
         self.runner = TerminalRunner(self.task, self.store)
@@ -1210,7 +1212,7 @@ class TerminalEquipmentBackendTests(unittest.TestCase):
         with (
             patch("src.home.forge.forge_quantity_controls_visible", return_value=True),
             patch("src.home.forge.forge_targeting_unset", return_value=True),
-            patch.object(ForgePanel, "_wait_quantity_preview", return_value=(None, 2)),
+            patch.object(ForgePanel, "_quantity_preview", return_value=(None, 2)),
             patch.object(ForgePanel, "count_idle_slots", return_value=4),
             self.assertRaises(TaskDisabledException),
         ):
@@ -1468,7 +1470,7 @@ class TerminalEquipmentBackendTests(unittest.TestCase):
             patch.object(ForgeRunner, "_enter_forge", side_effect=enter_then_stop),
             patch.object(ForgeRunner, "_leave_forge"),
             patch.object(ForgeRunner, "_observe_wave_on_forge", return_value=(dummy, 0, 4)),
-            patch.object(ForgePanel, "wait_queue_settled", return_value=(dummy, 4, 0)),
+            patch.object(ForgePanel, "read_queue", return_value=(dummy, 4, 0)),
             patch.object(ForgePanel, "open_recipe", return_value=dummy),
             patch.object(ForgePanel, "ensure_materials", return_value=dummy),
             patch.object(ForgePanel, "start_batch", return_value=4),
@@ -1519,7 +1521,7 @@ class TerminalEquipmentBackendTests(unittest.TestCase):
             patch.object(ForgeRunner, "_enter_forge", return_value=True),
             patch.object(ForgeRunner, "_leave_forge"),
             patch.object(ForgeRunner, "_observe_wave_on_forge", return_value=(dummy, 2, 2)),
-            patch.object(ForgePanel, "wait_queue_settled", return_value=(dummy, 4, 0)),
+            patch.object(ForgePanel, "read_queue", return_value=(dummy, 4, 0)),
             patch.object(ForgePanel, "open_recipe", return_value=dummy),
             patch.object(ForgePanel, "ensure_materials", return_value=dummy),
             patch.object(ForgePanel, "start_batch", return_value=2) as resume_start,

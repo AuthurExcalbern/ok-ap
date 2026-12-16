@@ -55,7 +55,7 @@ class HomeInventory:
             self.task.sleep(0.05)
         raise HomeReadError("Backpack did not open")
 
-    def _wait_tab_settled(
+    def _read_tab_frame(
         self,
         *,
         target_id: int,
@@ -107,8 +107,8 @@ class HomeInventory:
             self.task.sleep(0.05)
         raise HomeReadError(error_label)
 
-    def _wait(self, tab: int, *, select: bool = False) -> MatLike:
-        return self._wait_tab_settled(
+    def _tab_frame(self, tab: int, *, select: bool = False) -> MatLike:
+        return self._read_tab_frame(
             target_id=tab,
             tabs=TABS,
             other_tabs=EQUIP_TABS,
@@ -120,8 +120,8 @@ class HomeInventory:
             error_label=f"Backpack tab did not open: {tab}",
         )
 
-    def _wait_equip_tab(self, slot: int, *, select: bool = False) -> MatLike:
-        return self._wait_tab_settled(
+    def _equipment_frame(self, slot: int, *, select: bool = False) -> MatLike:
+        return self._read_tab_frame(
             target_id=slot,
             tabs=EQUIP_TABS,
             other_tabs=TABS,
@@ -133,11 +133,21 @@ class HomeInventory:
             error_label=f"Backpack equipment tab did not open: {slot}",
         )
 
-    def _inspect(self, cell):
-        """Only identical artwork (the two compasses) or a bad number needs a click."""
-        self.task.click(cell.x / 1920, (cell.y + 47) / 1080, after_sleep=0.18)
-        for frame in self.task.loop(2, raise_if_time_out=False):
+    def _inspect(self, cell, tab):
+        for frame in self.task.loop(4, raise_if_time_out=False):
             if frame is None:
+                continue
+            image = reference_frame(frame)
+            if active_tab(image) != tab:
+                continue
+            current = next(
+                (c for c in grid(image, tab)[0] if c.items == cell.items and c.x == cell.x and abs(c.y - cell.y) <= 3),
+                None,
+            )
+            if current is None:
+                continue
+            if not current.selected(image):
+                self.task.click(current.x / 1920, (current.y + 47) / 1080, after_sleep=0.35)
                 continue
             key = cell.items[0]
             if len(cell.items) > 1:
@@ -160,10 +170,18 @@ class HomeInventory:
 
     def _read_tab(self, tab, image, wanted, stock):
         previous = None
+        ticks = 0
+        misses = 0
         for page, _ in enumerate(self.task.loop(45, yield_frame=False, raise_if_time_out=False)):
             signature = cv2.resize(image[235:919, 260:1320], (144, 90), interpolation=cv2.INTER_AREA)
             if previous is not None and cv2.absdiff(previous, signature).mean() < 1.5:
-                return
+                misses += 1
+                if misses >= 3:
+                    return
+                self.task.scroll_relative(0.42, 0.65, -ticks, after_sleep=0.35)
+                image = self._tab_frame(tab)
+                continue
+            misses = 0
             previous = signature
             cells, ticks = grid(image, tab)
             pending = [c for c in cells if not wanted.isdisjoint(c.items)]
@@ -172,7 +190,7 @@ class HomeInventory:
                 if len(cell.items) == 1 and text.isdecimal() and int(text):
                     key, quantity = cell.items[0], int(text)
                 else:
-                    key, quantity = self._inspect(cell)
+                    key, quantity = self._inspect(cell, tab)
                 # The bottom page can overlap a previous one. Each ID has one stack.
                 if key in wanted:
                     stock[key] = quantity
@@ -183,7 +201,7 @@ class HomeInventory:
             if not ticks or not wanted:
                 return
             self.task.scroll_relative(0.42, 0.65, -ticks, after_sleep=0.19)
-            image = self._wait(tab)
+            image = self._tab_frame(tab)
         raise HomeReadError(f"Backpack tab {tab} did not settle")
 
     def _read_equip_tab(self, slot: int, image: MatLike, icon: str) -> int:
@@ -191,10 +209,18 @@ class HomeInventory:
         prev_sig: MatLike | None = None
         prev_image: MatLike | None = None
         prev_rows: list[int] = []
+        ticks = 0
+        misses = 0
         for page, _ in enumerate(self.task.loop(60, yield_frame=False, raise_if_time_out=False)):
             sig = equip_viewport_signature(image)
             if prev_sig is not None and cv2.absdiff(prev_sig, sig).mean() < 1.5:
-                return total
+                misses += 1
+                if misses >= 3:
+                    return total
+                self.task.scroll_relative(0.42, 0.65, -ticks, after_sleep=0.35)
+                image = self._equipment_frame(slot)
+                continue
+            misses = 0
             rows = equip_rows(image)
             if not rows:
                 return total
@@ -215,15 +241,19 @@ class HomeInventory:
             prev_image = image
             prev_rows = rows
             self.task.scroll_relative(0.42, 0.65, -ticks, after_sleep=0.19)
-            image = self._wait_equip_tab(slot)
+            image = self._equipment_frame(slot)
         raise HomeReadError(f"Backpack equipment tab {slot} did not settle")
 
     def _close_backpack(self) -> None:
-        self.task.send_key("esc", after_sleep=0.25)
-        for frame in self.task.loop(2.5, raise_if_time_out=False):
-            if frame is not None and self.task._ui_page_appear_in_frame(page_menu, frame):
+        for frame in self.task.loop(5, raise_if_time_out=False):
+            if frame is None:
+                continue
+            if self.task._ui_page_appear_in_frame(page_menu, frame):
                 return
-            self.task.sleep(0.08)
+            image = reference_frame(frame)
+            if active_tab(image) is not None or active_equip_tab(image) is not None:
+                self.task.send_key("esc", after_sleep=0.4)
+        raise HomeReadError("Could not close backpack")
 
     def scan(self, items=None) -> Counter[int]:
         """Read all catalogued home items by default. Never visits equipment tabs."""
@@ -236,10 +266,10 @@ class HomeInventory:
         try:
             for tab in TABS:
                 if tab in tabs:
-                    image = self._wait(tab, select=True)
+                    image = self._tab_frame(tab, select=True)
                     self._read_tab(tab, image, {i for i in wanted if backpack_tab(i) == tab}, stock)
         finally:
-            self.task.send_key("esc", after_sleep=0.18)
+            self._close_backpack()
         return stock
 
     def count_equipment(
@@ -268,7 +298,7 @@ class HomeInventory:
 
         self._open()
         try:
-            image = self._wait_equip_tab(resolved_slot, select=True)
+            image = self._equipment_frame(resolved_slot, select=True)
             return self._read_equip_tab(resolved_slot, image, item.icon)
         finally:
             self._close_backpack()

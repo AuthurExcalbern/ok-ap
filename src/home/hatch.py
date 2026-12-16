@@ -59,7 +59,7 @@ class HatchCollector:
             stations = self.nav.cards(self.building)
             # The last page can overlap a previous row. Visit the bottom row first.
             for cell in sorted(stations, reverse=True):
-                self.nav.open(self.building, stations[cell], retry=True)
+                self.nav.open(self.building, stations[cell])
                 self.process_building()
                 self.nav.close()
                 matched += 1
@@ -69,8 +69,7 @@ class HatchCollector:
                 break
         else:
             self.task.logger.warning(f"建筑扫描：达到 {self.nav.MAX_SCROLLS} 次滚动上限")
-        self.nav.list_frame()
-        self.task.send_key("esc", after_sleep=0)
+        self.nav.leave_list()
         self.task.ui_ensure(page_main)
 
     def _challenge_visible(self, frame) -> bool:
@@ -120,9 +119,11 @@ class HatchCollector:
                 if self._challenge_visible(frame):
                     if not returning:
                         self.task.logger.warning("孵化领取：误入危机讨伐，返回孵化柱")
-                        self.task.send_key("esc", after_sleep=0)
                         returning = True
-                        phase_start = now
+                        phase_start = retry_at = now
+                    if now >= retry_at:
+                        self.task.send_key("esc", after_sleep=0)
+                        retry_at = now + 1
                 elif returning and (
                     self.nav.list_visible(frame)
                     or any(self.task._ui_page_appear_in_frame(page, frame) for page in (page_home, page_main))
@@ -138,7 +139,7 @@ class HatchCollector:
                 self.task.sleep(0.2)
                 continue
 
-            if attempts >= 3 or now < retry_at:
+            if now < retry_at:
                 continue
             # 篮子摆动时底色和倾角会变化。只在队列右侧图标列匹配灰度轮廓，避开进度文字。
             if basket := self.task.find_one(

@@ -120,6 +120,13 @@ class Cell:
     y: int
     items: tuple[int, ...]
 
+    def selected(self, frame) -> bool:
+        """卡片选中时左侧和数量下方都有高亮金边，避免把上一件物品的详情当成当前数量。"""
+        x, y = self.x, self.y
+        left = frame[y + 15 : y + 80, x - 58 : x - 54, 2]
+        bottom = frame[y + 119 : y + 125, x - 36 : x + 36, 2]
+        return bool(left.mean(axis=0).max() > 150 and bottom.mean(axis=1).max() > 135)
+
     def number(self, frame):
         return frame[self.y + 98 : self.y + 119, self.x - 37 : self.x + 38]
 

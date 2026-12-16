@@ -704,10 +704,10 @@ class RunnerTests(unittest.TestCase):
         worker = Workshop(panel)
         rows = [Running(Batch(BOARD, 2, ()), 0, 0), Running(Batch(CARVING, 1, ()), 1, 0)]
         frame = object()
-        panel.wait_queue.return_value = frame, 3
+        panel.read_queue.return_value = frame, 3
         self.assertFalse(worker.matches_slots(rows))
         panel.slot_quantity.assert_not_called()
-        panel.wait_queue.return_value = frame, 2
+        panel.read_queue.return_value = frame, 2
         panel.slot_quantity.return_value = None
         with self.assertRaises(HomeReadError):
             worker.matches_slots(rows)

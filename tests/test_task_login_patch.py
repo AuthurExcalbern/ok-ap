@@ -92,7 +92,6 @@ def _make_executor(*, onetime_tasks=(), trigger_tasks=(), paused=False):
     executor.device_manager.get_preferred_device.return_value = {"device": "windows", "connected": True}
     executor.device_manager.supported_ratio = 16 / 9
     executor.feature_set = None
-    executor.wait_until_settle_time = 0
     executor.wait_scene_timeout = 10
     executor.exit_event = threading.Event()
     executor.debug_mode = False
@@ -172,7 +171,7 @@ class TestTaskLoginPatch(unittest.TestCase):
         task.sleep = advance
         task.next_frame = next_frame
         task.is_loading_screen = lambda frame=None: visible == "loading"
-        task.ui_page_appear = lambda page: page is visible
+        task._ui_page_appear_in_frame = lambda page, frame: page is visible
         task.box_of_screen = lambda *bounds: bounds
         task.click = Mock(side_effect=lambda box: clicks.append(visible) or True)
         task.back = Mock()
@@ -264,7 +263,7 @@ class TestTaskLoginPatch(unittest.TestCase):
 
                 self.assertEqual(
                     events,
-                    [("run", True, [page_login, page_small_month_card, page_claim_popup])],
+                    [("run", True, [page_login, page_small_month_card, page_small_month_card, page_claim_popup])],
                 )
                 task.back.assert_not_called()
 
@@ -639,7 +638,7 @@ class TestTaskLoginPatch(unittest.TestCase):
                 task = self._build_task(_CustomOnetimeTask)
                 task.next_frame = Mock(side_effect=error)
                 with self.assertRaises(type(error)):
-                    task._wait_for_stable_resolution()
+                    task._stable_resolution()
 
     def test_real_templates_login_to_main_for_non_daily_task(self):
         templates = Path(__file__).resolve().parents[1] / "ok_templates"
