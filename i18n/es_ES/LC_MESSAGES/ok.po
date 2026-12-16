@@ -1124,14 +1124,6 @@ msgstr ""
 "Hubo un problema de conexión con el Taller. Revisa la conexión a Internet o "
 "la configuración del proxy."
 
-msgid "此作品会在本机执行 Python 代码。请检查源码，仅在信任作者和当前内容时授权。"
-msgstr ""
-"Esta obra ejecuta código Python en tu equipo. Revisa el código y autoriza "
-"solo si confías en el autor y en este contenido."
-
-msgid "信任此版本"
-msgstr "Confiar en esta versión"
-
 msgid "关闭"
 msgstr "Cerrar"
 
@@ -1187,11 +1179,6 @@ msgstr ""
 "Se eliminarán los archivos locales. Si este plan está seleccionado, se "
 "restaurará el plan de combate integrado."
 
-msgid "将替换当前文件。安装后需重新查看源码并信任。"
-msgstr ""
-"Se sustituirán los archivos actuales. Tras la instalación, vuelve a revisar "
-"el código y confirma si confías en él."
-
 msgid "导入 ZIP"
 msgstr "Importar ZIP"
 
@@ -1202,7 +1189,7 @@ msgid "浏览作品"
 msgstr "Explorar"
 
 msgid "已安装"
-msgstr "Instaladas"
+msgstr "Instalada"
 
 msgid "我的投稿"
 msgstr "Mis envíos"
@@ -1231,12 +1218,6 @@ msgstr "Buscar"
 msgid "退出登录"
 msgstr "Cerrar sesión"
 
-msgid "已信任"
-msgstr "De confianza"
-
-msgid "未信任"
-msgstr "Sin autorizar"
-
 msgid "本地已修改"
 msgstr "Modificada localmente"
 
@@ -1245,14 +1226,6 @@ msgstr "Gestionar"
 
 msgid "本地修改将备份到 user_data/workshop/backups。"
 msgstr "Los cambios locales se guardarán en user_data/workshop/backups."
-
-msgid "安装完成。请在管理中查看源码，确认可信后再运行。"
-msgstr ""
-"Instalación completada. Abre Gestionar y revisa el código antes de autorizar"
-" la ejecución."
-
-msgid "取消信任"
-msgstr "Retirar confianza"
 
 msgid "管理已安装"
 msgstr "Gestionar instalados"
@@ -1275,9 +1248,6 @@ msgstr ""
 "Los paquetes sin conexión se instalan por separado y no sincronizan "
 "actualizaciones ni revocaciones."
 
-msgid "查看并信任"
-msgstr "Revisar y autorizar"
-
 msgid "第 {page} 页，共 {total} 项"
 msgstr "Página {page} · {total} elementos"
 
@@ -1287,22 +1257,14 @@ msgstr "Actualización disponible"
 msgid "更新"
 msgstr "Actualizar"
 
-msgid "请在「创意工坊」的已安装列表中查看源码并信任此版本。"
-msgstr "En Instaladas del Taller, revisa el código y autoriza esta versión."
-
 msgid "此版本已被撤销，请在「创意工坊」中更换版本。"
 msgstr "Esta versión se ha revocado. Elige otra en el Taller."
 
 msgid "作品正在使用，请结束运行后重试。"
 msgstr "La obra está en uso. Detén la ejecución y vuelve a intentarlo."
 
-msgid "作品文件已更改，请重新查看源码后再确认信任。"
-msgstr ""
-"Los archivos han cambiado. Vuelve a revisar el código antes de autorizarlo."
-
-msgid "存在本地修改，请先确认保留备份。"
-msgstr ""
-"Hay cambios locales. Confirma primero que quieres conservar una copia."
+msgid "作品文件已更改，请刷新后重试。"
+msgstr "Los archivos han cambiado. Actualiza la lista e inténtalo de nuevo."
 
 msgid "请通过「创意工坊」导入此作品包后再使用。"
 msgstr "Importa el paquete desde el Taller antes de usarlo."
