@@ -8,11 +8,11 @@ from ok.util.GlobalConfig import (
     is_portable_install,
 )
 
-from cloud.launcher import WindowChoiceApp
+from cloud.launcher import CLOUD_CONFIG_FOLDER, WindowChoiceApp, cloud_options
 from src.config import config
 
 
-def main(*, debug=False, cloud_profile=None):
+def main(*, debug=False, cloud_profile=None, cloud_browser=None):
     import pyappify
 
     launch_config = config.copy()
@@ -20,8 +20,9 @@ def main(*, debug=False, cloud_profile=None):
         ["cloud.window_route", name] if name == "SuperQueueTask" else [module, name]
         for module, name in config["onetime_tasks"]
     ]
+    launch_config["global_configs"] = [*launch_config.get("global_configs", ()), cloud_options]
     if cloud_profile is not None:
-        launch_config["config_folder"] = "configs/cloud"
+        launch_config["config_folder"] = CLOUD_CONFIG_FOLDER
         launch_config.pop("child_session", None)
     if debug:
         launch_config["debug"] = True
@@ -38,7 +39,7 @@ def main(*, debug=False, cloud_profile=None):
 
     # PyAppify 2 direct EXE and CMD launches use the archive marker instead of PYAPPIFY_VERSION.
     if pyappify.pyappify_version or is_portable_install(pyappify):
-        WindowChoiceApp(launch_config, cloud_profile=cloud_profile).start()
+        WindowChoiceApp(launch_config, cloud_profile=cloud_profile, cloud_browser=cloud_browser).start()
         return
 
     # Headless CLI runs from source still consult Basic Options before creating shortcuts.
@@ -47,7 +48,7 @@ def main(*, debug=False, cloud_profile=None):
     basic_options.default_config.update(shortcut_defaults)
     launch_config["global_configs"] = [*launch_config.get("global_configs", ()), basic_options]
 
-    app = WindowChoiceApp(launch_config, cloud_profile=cloud_profile)
+    app = WindowChoiceApp(launch_config, cloud_profile=cloud_profile, cloud_browser=cloud_browser)
     # ok-script rewrites shortcut defaults during Basic Options registration.
     basic_options.default_config.update(shortcut_defaults)
     app.start()
