@@ -1576,6 +1576,25 @@ uv run --locked python -m unittest discover -s tests -p test_game_text.py
   按键提示去除按键标签。更换星结卡和资源完整性检查是不能自动确认的反例。
   测试无需联网，本地有对应缓存时还会从原表重新核对名称和样本。
 
+### 源千代活动入口
+
+国服表 `35102511` 的 `game_events[60002]` 给出「刃鸣！狩猎盛典！」和序章任务
+`guideTaskId=900001`「开幕，狩猎盛典！」。文本同步工具按 `systemId` 核对
+`game_events_cul` 的角色 `104001`，并用活动名和任务名填入解锁提示。
+「花会缘结之约」与盛典共用列表图标，进入前需核对活动名所在行的选中状态。
+重置修行和离开盛典的弹窗也含活动名，均作为解锁提示的反例。
+
+国服资源包 `3403586` 的 `pageActivityScenarioMain` 中，`go_104001` 下的
+`btnStartCultivation` 包含直径 96 的圆钮和独立的重置键。画面缩放到 800×450 后，
+国服截图的启行圆心约为 (580, 289)，日服截图约为 (580, 319)。
+日服客户端切换简中后仍会沿用日服布局。
+[识别器](../../src/image/chiyo.py)按当前帧定位圆钮，首次引导也复用该坐标。
+以下命令可复验两种布局和三服文本。
+
+```powershell
+uv run --locked python -m unittest tests.test_chiyo_task tests.test_game_text
+```
+
 ### 每日委托名称的来源
 
 委托配置和账号覆盖保存国服关名。选关时，

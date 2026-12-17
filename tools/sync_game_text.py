@@ -175,6 +175,18 @@ def ocr_examples(game: GameText, stages, maps):
     }
     if 10001 in game.index("game_events") and text("game_events", 10001) != event["ancestral_war_song"][0]:
         raise ValueError("祖灵战歌的列表名称与活动页标题不一致")
+    chiyo = game.index("game_events")[60002]
+    if game.index("game_events_cul")[chiyo["systemId"]]["defaulthero"] != 104001:
+        raise ValueError("活动 60002 的修行角色与源千代不符")
+    title = text("game_events", 60002)
+    guide = chiyo["guideTaskId"]
+    prompt = word("gameevents_cul_task_unlock_tips")
+    if game.server == "tw" and guide not in game.index("task"):
+        # 台服旧版尚无序章任务，保留解锁提示原文，用活动标题核对「狩獵盛典」。
+        opening = title
+    else:
+        opening = text("task", guide)
+        prompt = prompt.format(title, opening)
     cards = {
         key: entry["zh_CN"]["string"]
         for key, entry in commission.items()
@@ -214,10 +226,9 @@ def ocr_examples(game: GameText, stages, maps):
     )
     return {
         "chiyo": {
-            "event": [text("game_events", 60002)],
-            "quest_prompt": [word("gameevents_cul_task_unlock_tips")],
-            # 台服旧版尚无序章任务，使用该服活动标题中同样显示的「狩獵盛典」。
-            "opening": [text("task", 900001) if 900001 in game.index("task") else text("game_events", 60002)],
+            "event": [title],
+            "quest_prompt": [prompt],
+            "opening": [opening],
             "activity_menu": [text("ui_top_bar", 2, "backTxt")],
             "skip_scene": [word("ui_plot_skip"), word("ui_repeat_skip")],
             "leave_map": [word("ui_cul_events_tips")],
@@ -329,7 +340,12 @@ def sync_text(cn: GameText, game: GameText, *, write: bool):
     examples = ocr_examples(game, stages, maps)
     # 放弃当前修行、更换用尽的卡片和检查资源完整性时都不能自动确认。
     exclusions = {
-        "chiyo": {"quest_prompt": [game.word("ui_cul_restart")], "claim": [game.word("ui_novicetask_alreadyreceived")]},
+        "chiyo": {
+            # 花会缘结之约与源千代共用活动类型和未选中图标。
+            "event": [game.text("game_events", 60001)],
+            "quest_prompt": [game.word("ui_cul_restart"), game.word("Cul104001_pageScenarioTravel_cul104001_1024")],
+            "claim": [game.word("ui_novicetask_alreadyreceived")],
+        },
         "home_production": {"hatch_card_prompt": [game.word("ui_eggSelectCard_tip_text_1")]},
         "login": {"resource_update": [game.word("notice_res_check_content")]},
     }
