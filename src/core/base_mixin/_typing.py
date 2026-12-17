@@ -32,6 +32,8 @@ if TYPE_CHECKING:
         lang: LangAccessor
         once_sleep_time: float
 
+        @property
+        def safe_box(self) -> Box: ...
         def active_time(self) -> float: ...
         @overload
         def loop(

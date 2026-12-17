@@ -5,13 +5,16 @@ import time
 from copy import deepcopy
 from dataclasses import replace
 
-from ok import FinishedException, TaskDisabledException
+from ok import CannotFindException, FinishedException, TaskDisabledException, WaitFailedException
+from ok.task.exceptions import CaptureBusyException, CaptureException
 
 from src.account.store import account_key
-from src.core.base_mixin.map_mixin import MapLockedError, WaypointLockedError
+from src.core.base_mixin.map_mixin import MapLockedError, MapUnavailableError, WaypointLockedError
 from src.core.game_window import capture_manual_frame
 from src.core.local_meta import local_package
+from src.data.page import PageNotFoundError
 from src.home.orders.board import OrderBoard
+from src.home.reading import HomeReadError
 from src.home.scheduler import TerminalRunner
 from src.home.terminal import terminal_store
 from src.image.map_location import locate_player
@@ -19,7 +22,7 @@ from src.interaction.mouse import InputFocusError
 from src.patrol import Patrol, PatrolPoint, PatrolScheduler
 from src.patrol.store import patrol_store
 from src.route.base_scheduler import RoutePause
-from src.route.navigation import RouteInputReleaseError
+from src.route.navigation import RouteInputReleaseError, RouteNavigationError
 from src.route.store import route_store
 from src.route.task import BaseRouteTask
 from src.super_queue.model import PRODUCTION, Plan
@@ -27,6 +30,16 @@ from src.super_queue.scheduler import Defer, Done, Entry, Scheduler, State, Yiel
 from src.super_queue.store import TimingStore
 from src.tasks.account_session import resolve_ledger_accounts
 from src.tasks.queue_members import InvalidMember, MemberSession, ReviewRequired, registered
+
+_SCREEN_ERRORS = (
+    PageNotFoundError,
+    RouteNavigationError,
+    MapUnavailableError,
+    HomeReadError,
+    CannotFindException,
+    WaitFailedException,
+    TimeoutError,
+)
 
 
 class SuperQueueTask(BaseRouteTask):
@@ -250,6 +263,7 @@ class SuperQueueTask(BaseRouteTask):
         self.info_set(self.tr("当前成员"), member.label or member.target)
         self._publish()
         ctx = self.queue_context = MemberSession(self, queue, run)
+        check_popup = False
         try:
             self.executor.check_enabled()
             result = self._execute(ctx)
@@ -261,19 +275,39 @@ class SuperQueueTask(BaseRouteTask):
             raise
         except Exception as exc:
             self.logger.exception(f"Queue member {member.id} failed")
+            permanent = isinstance(exc, (InvalidMember, FileNotFoundError, MapLockedError, WaypointLockedError))
+            check_popup = (
+                not permanent
+                and isinstance(exc, _SCREEN_ERRORS)
+                and member.kind != "order"
+                and getattr(self._tasks.get(member.id), "needs_frame", True)
+            )
             queue.fail(
                 run,
                 time.time(),
                 exc,
                 retry=ctx.retry_allowed,
-                permanent=isinstance(exc, (InvalidMember, FileNotFoundError, MapLockedError, WaypointLockedError)),
+                permanent=permanent,
             )
         finally:
             self.queue_context = None
             self.skip_id = ""
+        if check_popup:
+            self._recover_bond_level_up()
         self._publish()
         if member.pause_on_failure and queue.state.history[member.id].result == "failed":
             self.pause()
+
+    def _recover_bond_level_up(self):
+        # 成员已释放输入。只清除已识别的遮挡，保留原来的失败结果和重试策略。
+        try:
+            for frame in self.loop(time_out=3, raise_if_time_out=False):
+                if frame is None or self.is_loading_screen(frame):
+                    continue
+                if not self._handle_bond_level_up(frame):
+                    return
+        except (CaptureBusyException, CaptureException, RouteNavigationError, TimeoutError) as exc:
+            self.logger.warning(f"Cannot check for bond level-up after member failure: {exc}")
 
     def _execute(self, ctx):
         m = ctx.member
