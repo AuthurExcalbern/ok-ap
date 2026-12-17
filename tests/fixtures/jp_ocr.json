@@ -102,6 +102,15 @@
       "searing_guard": [
         "急熾の障壁"
       ],
+      "event_menu": [
+        "イベント"
+      ],
+      "event_view": [
+        "確認"
+      ],
+      "ancestral_war_song": [
+        "御霊の戦歌"
+      ],
       "investigate_objective": [
         "調査へ向かう 0/1"
       ],

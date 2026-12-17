@@ -1583,6 +1583,11 @@ uv run --locked python -m unittest discover -s tests -p test_game_text.py
 OCR 数据在 `assets/lang/commission.json`，下拉菜单的本地化名称在 gettext
 目录中。待核实的语言节点留空。
 
+- 「活动」单独走 F1 入口。「祖灵战歌」按 `ui_top_bar` 121 核对三服标题，
+  国服和日服另核对 `game_events` 10001 的列表名。活动配置只保存活动名。
+  从关卡详情读取选中章节、当前体力和单次消耗，到编队页再次核对章节。
+  活动副本的目标行和开箱体力位置与普通委托不同。结算后须确认仍为同一章节、
+  单次消耗相同且体力已下降，才能再次挑战。
 - 台服 20 项均按 `dungeon_material` 的关卡 ID 核对各难度。菜单显示「無懼的戰砧」「急熾之御」等原文，
   OCR 另外接受「急熾之禦」和「千錘百錬」等字形。
 - 国服 `35102511` 和日服 `35107086` 的 20 项均按 `dungeon_material` 的关卡 ID 核对各难度。

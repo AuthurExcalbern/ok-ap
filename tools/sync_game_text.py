@@ -146,6 +146,9 @@ def game_names(cn: GameText, game: GameText):
         add_name(stages, source, game.text("dungeon_material", key))
     for source, name in stages.items():
         add_name(names, source, name)
+    # 台服的锁定版本尚无 game_events[10001]，三个区服均已有活动页标题。
+    pair("ui_top_bar", 2, "backTxt", expected="活动")
+    pair("ui_top_bar", 121, "backTxt", expected="祖灵战歌")
 
     maps = {}
     for area in map_catalog().values():
@@ -165,7 +168,18 @@ def ocr_examples(game: GameText, stages, maps):
         for i in range(11, 18)
     }
     commission = json.loads((LANG / "commission.json").read_text(encoding="utf-8"))
-    cards = {key: entry["zh_CN"]["string"] for key, entry in commission.items() if "string" in entry["zh_CN"]}
+    event = {
+        "event_menu": [text("ui_top_bar", 2, "backTxt")],
+        "event_view": [word("ui_gameevents_gotosee")],
+        "ancestral_war_song": [text("ui_top_bar", 121, "backTxt")],
+    }
+    if 10001 in game.index("game_events") and text("game_events", 10001) != event["ancestral_war_song"][0]:
+        raise ValueError("祖灵战歌的列表名称与活动页标题不一致")
+    cards = {
+        key: entry["zh_CN"]["string"]
+        for key, entry in commission.items()
+        if key not in event and "string" in entry["zh_CN"]
+    }
     if set(cards.values()) != set(stages):
         raise ValueError(f"委托列表与解包数据不符：{set(cards.values()) ^ set(stages)}")
     signs = ("ranch", "house", "garden", "square")
@@ -214,6 +228,7 @@ def ocr_examples(game: GameText, stages, maps):
         "cloud_route": {"takeoff": [hints[13]], "altitude": [hints[14], hints[15]]},
         "commission": {
             **{key: [stages[name]] for key, name in cards.items()},
+            **event,
             "investigate_objective": [word("dungeon_show_110").format("", 0, 1)],
             "reward_objective": [word("dungeon_show_27")],
         },
