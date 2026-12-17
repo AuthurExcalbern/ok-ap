@@ -1,4 +1,4 @@
-"""从同一版本的 PC 热更新资源一次更新家园建筑、配方、订单和物品图标。"""
+"""从指定区服的 PC 热更新资源一次更新家园建筑、配方、订单和物品图标。"""
 
 import argparse
 import sys
@@ -30,7 +30,7 @@ def extract_home(resources: GameResources, output: Path, csv_path: Path | None =
     recipes = RecipeCatalog(tables, buildings.production_groups).build()
     orders = build_orders(tables, recipes["recipes"], recipes["forging_recipes"])
 
-    release = {"server": resources.server, "version": resources.version}
+    release = {"server": resources.server, "version": resources.version, "texture_version": resources.texture_version}
     metadata = {**release, "language": tables.lang}
     textures = HomeTextures(resources)
     output.mkdir(parents=True, exist_ok=True)

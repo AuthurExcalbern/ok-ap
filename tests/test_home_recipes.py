@@ -27,6 +27,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RecipeModelTests(unittest.TestCase):
+    def test_mill_batch_limits_and_material_satiety_costs(self):
+        mill = [r for r in RECIPES_BY_ID.values() if HomeBuilding.MILL in r.buildings]
+        self.assertEqual(sum(len(r.products) for r in mill), 31)
+        self.assertEqual({r.batch_limit for r in mill}, {500})
+        self.assertEqual(RECIPES_BY_ID[304006].satiety_cost, 1)  # 青铜锭
+        self.assertEqual({(r.batch_limit, r.satiety_cost) for r in FORGING_RECIPES_BY_ID.values()}, {(1, 20)})
+
     def test_full_catalog_is_distinct_from_supported_queue_recipes(self):
         self.assertEqual(len(RECIPES_BY_ID), 244)
         self.assertEqual(sum(len(r.products) for r in RECIPES_BY_ID.values()), 444)

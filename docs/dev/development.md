@@ -82,7 +82,7 @@ Python 模块文件统一用 `snake_case.py`，`tests/` 中的测试文件用 `t
 
 脚本拉起游戏后会先校验首帧和分辨率，再等待 `page_login`。
 `src/patches/start_login_page_patch.py` 在等待期间检查资源更新弹窗。只有确认按钮和
-弹窗正文同时匹配才点击。游戏已经打开时，也会检查设备校验的首帧是否有此弹窗。
+下载资源或因更新重启游戏的正文同时匹配才点击。游戏已经打开时，也会检查设备校验的首帧是否有此弹窗。
 确认后持续等待登录页出现，下载和校验不占用任务导航时间，用户可以随时取消启动。
 同一弹窗仍在时，至少间隔 5 秒才重试确认。
 
@@ -185,12 +185,19 @@ view = self.open_region_map(101000)  # 保持弗利斯城邦的区域地图打�
 
 地图和家园资产提取工具共用 `tools/game_cdn.py` 下载 PC 热更新资源，由 `tools/game_assets.py`
 解析清单、配置表和纹理。生成时不需要安装游戏，应用运行时只读仓库中的生成结果。
-默认使用 `RELEASES` 中已验证的国服资源版本，`--server jp` 选择日服。
-`--version` 接受相应区服的数字资源版本号。工具不会自动追踪新版本。
-同一次提取的字符串、数据表和纹理必须来自相同区服和版本。
+默认使用 `RELEASES` 中锁定的国服资源，`--server jp` 选择日服。一次提取只使用一个区服。
+字符串池和配置表共用 `--version`。若同次更新的纹理清单 `default_package` 单独编号，
+用 `--texture-version` 一起指定。试用未锁定的表版本时，省略纹理号会按表版本查找纹理，
+缺包时会报错。工具不会自动追踪新版本或回退到旧包。
+
+12 月 17 日的日服客户端使用表 `35107086` 和纹理 `3510739`。
+国服表已更新到 `35102511`。因国服本次纹理号尚未确认，显式锁定国服 `3403586`。
+家园和地图引用的 619 个纹理资源在新表中都能按原路径定位，
+且与新版日服对应资源的 SHA-256 逐项一致。
+此核对只覆盖项目用到的资源。
 
 清单按对应的 `.hash` 校验，按需下载包含所选资源的 `.r` 包，核对文件大小、CRC 和切片。
-缓存位于 `cache/game_cdn/<区服>/<版本>/<包名>/`，可用 `--cache` 改位置。
+缓存位于 `cache/game_cdn/<区服>/<实际包版本>/<包名>/`，可用 `--cache` 改位置。
 清单缺失或资源校验持续失败时，先确认区服和版本。要复查新版本，先用
 `--version` 和单独的 `--output` 目录试导出，核对产物后再更新 `RELEASES` 和回归测试。
 
@@ -216,7 +223,8 @@ gettext 原文的中文名称。`--output` 指定四个子目录的共同父目�
 
 ```powershell
 uv run --locked python tools/extract_home.py --output tmp/home_cn --csv tmp/home_recipes.csv
-uv run --locked python tools/extract_home.py --server jp --output tmp/home_jp
+uv run --locked python tools/extract_home.py --server jp `
+    --version 35107086 --texture-version 3510739 --output tmp/home_jp
 uv run --locked python -m unittest discover -s tests -p "test_extract*.py"
 uv run --locked python -m unittest discover -s tests -p "test_home*.py"
 ```
@@ -264,7 +272,8 @@ uv run --locked python -m unittest discover -s tests -p "test_home*.py"
   `possible_outputs`（展开嵌套掉落表所得装备，含部位 `slot`、品质 `rarity`、
   套装 `set_id`/`set_name` 与万分比掉率 `weight_bps`）分别导出物品 `icon` 到 `items/`。
   两类配方均以 `seconds` 记录单次基础生产秒数
-  （`accessory_product` 的分钟耗时换算为秒）。
+  （`accessory_product` 的分钟耗时换算为秒）。`batch_limit` 记录单次生产上限（`numberLimit`），
+  `satiety_cost` 记录饱腹值消耗（`satietyScore`）。同组各品质的这三项数值必须一致。
 
 普通配方按 `recipe_id` 查询 `RECIPES_BY_ID`，锻造配方单独查询 `FORGING_RECIPES_BY_ID`。
 两个来源表各自编号。物品用 `(item_type, item_id)` 唯一标识，不同配方可以产出同一物品。

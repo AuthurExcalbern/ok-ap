@@ -142,7 +142,7 @@ class LoginModule(_LangModuleBaseT):
     """login — OCR 语言节点（值取自 zh_CN）"""
 
     resource_update: re.Pattern[str]
-    """需要更新.*游戏资源|游戏资源.*需要更新"""
+    """需要更新.*游戏资源|游戏资源.*需要更新|检测到更新内容[，,]?游戏即将重启|检测到游戏更新[，,]?需要重启游戏完成更新"""
 
 
 class MapNamesModule(_LangModuleBaseT):
