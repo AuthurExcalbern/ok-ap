@@ -324,3 +324,6 @@ class HomeExtractorTests(unittest.TestCase):
         self.assertEqual((resources.version, resources.texture_version), ("124", "123"))
         main(["--server", "jp", "--output", str(self.home), "--csv", str(self.csv)])
         self.assertEqual(run.call_args.args[1:], (self.home, self.csv))
+        main(["--server", "tw", "--cache", str(self.root)])
+        resources, output, _ = run.call_args.args
+        self.assertEqual(output, self.root / "tw" / resources.version / "home")

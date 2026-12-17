@@ -11,7 +11,7 @@ import numpy as np
 import requests
 
 from tools.game_assets import YOO_MANIFEST_MAGIC, xor_transform_mmap
-from tools.game_cdn import RELEASES, GameResources
+from tools.game_cdn import RELEASES, GameResources, package_language
 
 
 def _manifest(version="123", payload=b"abcde", offset=1, crc=None, package="default_package"):
@@ -69,6 +69,31 @@ class GameCdnTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.cache = Path(tmp.name)
+
+    @patch("tools.game_cdn.requests.get")
+    def test_tw_uses_its_own_pc_manifests_and_cache(self, get):
+        resources = GameResources("tw", cache=self.cache)
+        root = "https://l1-prod-patch-all-p3-cht.jimi-global.com/project-3/cht/windows"
+        for package in ("raw_base_package", "raw_streaming_package", "default_package"):
+            with self.subTest(package=package):
+                version = resources.texture_version if package == "default_package" else resources.version
+                manifest = _manifest(version, package=package)
+                get.side_effect = _responses(manifest)
+                path = resources.manifest(package).path
+                stem = f"0release_{package}_{version}"
+                self.assertEqual(
+                    [c.args[0] for c in get.call_args_list[-2:]], [f"{root}/{stem}.{ext}" for ext in ("hash", "bytes")]
+                )
+                self.assertEqual(path, self.cache / "tw" / version / package / f"{stem}.bytes")
+                self.assertEqual(path.read_bytes(), manifest)
+
+    def test_tw_requires_cht_even_if_en_is_first(self):
+        archive = MagicMock(languages=["en", "cht"])
+        self.assertEqual(package_language("tw", archive), "cht")
+        self.assertEqual(package_language("tw", archive, "en"), "en")
+        archive.languages = ["en"]
+        with self.assertRaisesRegex(ValueError, "cht"):
+            package_language("tw", archive)
 
     @patch("tools.game_cdn.requests.get")
     def test_verified_slices_offline_reuse_and_cache_repair(self, get):

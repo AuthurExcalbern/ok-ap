@@ -26,14 +26,30 @@ class Release:
     prefix: str
     version: str
     texture_version: str
+    language: str
 
 
 # 固定已经验证过的 PC 资源版本，避免一次导出跨越更新。--version 可验证新版本。
 RELEASES = {
     # 国服本次纹理号待确认。3403586 中项目引用的 619 个资源与日服 3510739 逐项校验一致。
-    "cn": Release("https://prod-patch-all-p3-cn.manjuu.com/project-3/chs/windows", "00", "35102511", "3403586"),
-    "jp": Release("https://pjs-static.azurpromilia.jp/project-3/jp/windows", "0release", "35107086", "3510739"),
+    "cn": Release("https://prod-patch-all-p3-cn.manjuu.com/project-3/chs/windows", "00", "35102511", "3403586", "chs"),
+    "jp": Release("https://pjs-static.azurpromilia.jp/project-3/jp/windows", "0release", "35107086", "3510739", "jp"),
+    "tw": Release(
+        "https://l1-prod-patch-all-p3-cht.jimi-global.com/project-3/cht/windows",
+        "0release",
+        "3384957",
+        "3384957",
+        "cht",
+    ),
 }
+
+
+def package_language(server: str, archive: TableArchive, override: str | None = None) -> str:
+    # 台服还包含 en 表，语言在清单中的排列顺序不代表客户端默认语言。
+    lang = RELEASES[server].language if override is None else override
+    if lang not in archive.languages:
+        raise ValueError(f"{server} 资源表缺少语言 {lang!r}（可用: {', '.join(archive.languages)}）")
+    return lang
 
 
 def add_cdn_arguments(parser: argparse.ArgumentParser) -> None:
