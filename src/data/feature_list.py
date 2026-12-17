@@ -78,6 +78,8 @@ class FeatureList(str, Enum):
     skip_dialog = "skip_dialog"
     small_month_card = "small_month_card"
     star_link_icon = "star_link_icon"
+    story_remember_check = "story_remember_check"
+    story_remember_uncheck = "story_remember_uncheck"
     treasure_icon = "treasure_icon"
     treasure_key_icon = "treasure_key_icon"
     tutorial_arrow_right = "tutorial_arrow_right"

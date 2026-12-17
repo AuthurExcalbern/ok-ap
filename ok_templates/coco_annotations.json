@@ -533,6 +533,18 @@
       "file_name": "home_seed_storage.png",
       "width": 1920,
       "height": 1080
+    },
+    {
+      "id": 97,
+      "file_name": "screenshot_20261217_230959.png",
+      "width": 1920,
+      "height": 1080
+    },
+    {
+      "id": 98,
+      "file_name": "screenshot_20261217_231321.png",
+      "width": 1920,
+      "height": 1080
     }
   ],
   "annotations": [
@@ -1575,6 +1587,32 @@
       ],
       "area": 3640,
       "iscrowd": 0
+    },
+    {
+      "id": 220,
+      "image_id": 97,
+      "category_id": 220,
+      "bbox": [
+        1164.0,
+        705.0,
+        30.0,
+        30.0
+      ],
+      "area": 900.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 221,
+      "image_id": 98,
+      "category_id": 221,
+      "bbox": [
+        1097.0,
+        705.0,
+        30.0,
+        30.0
+      ],
+      "area": 900.0,
+      "iscrowd": 0
     }
   ],
   "categories": [
@@ -1970,6 +2008,16 @@
     {
       "id": 219,
       "name": "home_seed_storage",
+      "supercategory": ""
+    },
+    {
+      "id": 220,
+      "name": "story_remember_uncheck",
+      "supercategory": ""
+    },
+    {
+      "id": 221,
+      "name": "story_remember_check",
       "supercategory": ""
     }
   ]
