@@ -18,3 +18,7 @@ QUEUE_PLANS_FILE = USER_DATA / "configs" / "super_queue_plans.json"
 QUEUE_TIMING_FILE = USER_DATA / "super_queue" / "timing.json"
 HOME_TERMINAL_FILE = USER_DATA / "home" / "terminal.json"
 REPORTS_DIR = USER_DATA / "reports"
+
+
+def queue_selection_file(plans: Path) -> Path:
+    return plans.with_suffix(".selected.json")
