@@ -338,6 +338,8 @@ class BaseGameTask(AccountOverrideMixin, RuntimeMixin, UIMixin, MapMixin, Framew
             frame = self.next_frame()
             if frame is None or self.is_loading_screen(frame):
                 return False
+            if self._handle_bond_level_up(frame):
+                return False
             if self.handle_login(frame) or self.handle_confirm(frame) or self.handle_claim_popup(frame):
                 self.sleep(self.once_sleep_time)
             elif esc and self.find_one(FeatureList.close_button, frame=frame):

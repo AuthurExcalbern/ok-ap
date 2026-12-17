@@ -12,6 +12,7 @@ from src.data.page import (
     page_main,
     page_small_month_card,
 )
+from src.image.bond_level_up import bond_level_up_visible
 from src.image.loading_screen import loading_screen_visible
 
 logger = Logger.get_logger(__name__)
@@ -22,6 +23,7 @@ class UIMixin(TaskMixinBase):
 
     once_sleep_time = 1.5
     _logged_in = False
+    _last_bond_click = -1.0
     # 登录加载结束和小月卡退场时，主界面都可能短暂出现。
     LOGIN_MAIN_STABLE_SECONDS = 1.5
 
@@ -47,6 +49,18 @@ class UIMixin(TaskMixinBase):
     def ui_page_appear(self, page: Page | str) -> bool:
         """检查当前帧是否匹配指定页面的特征。"""
         return self._ui_page_appear_in_frame(page)
+
+    def _handle_bond_level_up(self, frame) -> bool:
+        """本帧有牵绊提升遮挡时只点底部空白处，由调用方在新帧核验。"""
+        if not bond_level_up_visible(frame):
+            return False
+        if 0 <= self.active_time() - self._last_bond_click < 0.5:
+            self.sleep(0.05)
+        else:
+            logger.info("Dismissing bond level-up popup")
+            self.click(self.safe_box)
+            self._last_bond_click = self.active_time()
+        return True
 
     def _ui_route_page(self, destination: Page, frame) -> Page | None:
         if destination is page_main:
@@ -123,6 +137,11 @@ class UIMixin(TaskMixinBase):
                     self.sleep(0.1)
                     continue
 
+                # 牵绊提升可覆盖任意页面，关闭后重新辨认下层页面。
+                if self._handle_bond_level_up(frame):
+                    page_not_found_time = None
+                    main_since = None
+                    continue
                 current_page = self._ui_route_page(dest_page, frame)
                 if current_page is not page_main:
                     main_since = None
@@ -188,6 +207,11 @@ class UIMixin(TaskMixinBase):
         if Page.get(page) is page_main:
             return self.ui_goto(page, time_out=time_out)
         frame = self.next_frame()
-        if frame is not None and not self.is_loading_screen(frame) and self._ui_page_appear_in_frame(page, frame):
+        if (
+            frame is not None
+            and not self.is_loading_screen(frame)
+            and self._ui_page_appear_in_frame(page, frame)
+            and not bond_level_up_visible(frame)
+        ):
             return True
         return self.ui_goto(page, time_out=time_out)

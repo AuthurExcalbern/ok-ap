@@ -328,13 +328,34 @@ class TestCommissionOcr(unittest.TestCase):
         stages = task.sub_task_config_type["选择委托"]["options"]
         self.assertEqual(len(stages), 20)
         labels = [Box(0, 0, 1, 1, name=translations.gettext(stage)) for stage in stages]
+        jp = get_lang_accessor("ja_JP").commission
         for stage, label in zip(stages, labels, strict=True):
             with self.subTest(stage=stage):
                 self.assertNotEqual(label.name, stage)
                 key = COMMISSION_NAME_KEYS[task.commission_types[stage]][stage]
                 names = task.lang.commission.matchers_for_all_locales(key)
                 self.assertIn(stage, names)
+                self.assertEqual(find_boxes_by_name(labels, [getattr(jp, key)]), [label])
                 self.assertEqual(find_boxes_by_name([*labels, Box(0, 0, 1, 1, name="")], names), [label])
+
+    def test_japanese_equipment_stages_accept_whole_names_from_both_versions(self):
+        jp = get_lang_accessor("ja_JP").commission
+        menu = gettext.translation("ok", localedir=SCREENSHOTS.parent / "i18n", languages=["ja_JP"])
+        for stage, current, previous in (
+            ("苍雷之卫", "蒼雷の防護", "蒼雷の護り"),
+            ("烈炎之佑", "烈炎の加護", "烈炎の護り"),
+            ("湍流之守", "急流の守護", "急流の護り"),
+            ("丘薮之陲", "丘陵の境界", "丘陵の辺境"),
+            ("长风之护", "大気の抱擁", "大気の護り"),
+            ("严寒之屏", "厳寒の防壁", "厳寒の壁"),
+            ("日月之捍", "陽月の防衛", "日月の守り"),
+            ("急炽之御", "急熾の障壁", "急熾の守り"),
+        ):
+            with self.subTest(stage=stage):
+                self.assertEqual(menu.gettext(stage), current)
+                matcher = getattr(jp, COMMISSION_NAME_KEYS["daily_equipment"][stage])
+                labels = [Box(0, 0, 1, 1, name=s) for s in (current, previous, f"{current} IV", f"依頼・{previous}")]
+                self.assertEqual(find_boxes_by_name(labels, [matcher]), labels[:2])
 
     def test_traditional_chinese_matches_only_the_requested_stage(self):
         # 台服 3384957 的关卡名。「無懼的戰砧」等名称与简体逐字转换的结果不同。
@@ -363,11 +384,15 @@ class TestCommissionOcr(unittest.TestCase):
         task = self.make_task()
         self.assertEqual(set(expected), set(task.commission_types))
         tw = get_lang_accessor("zh_TW").commission
+        menu = gettext.translation("ok", localedir=SCREENSHOTS.parent / "i18n", languages=["zh_TW"])
+        self.assertEqual(menu.gettext("选择委托"), "選擇委託")
+        self.assertEqual(menu.gettext("每日委托-武备获取"), "每日委託-武備獲得")
         labels = {stage: Box(0, 0, 1, 1, name=name) for stage, name in expected.items()}
         candidates = [*labels.values(), Box(0, 0, 1, 1, name="")]
         for stage, label in labels.items():
             with self.subTest(stage=stage):
                 key = COMMISSION_NAME_KEYS[task.commission_types[stage]][stage]
+                self.assertEqual(menu.gettext(stage), label.name)
                 # 即使简繁同名也要检查繁体词条，避免其他语言的匹配规则掩盖漏填。
                 self.assertEqual(find_boxes_by_name(candidates, [getattr(tw, key)]), [label])
                 names = task.lang.commission.matchers_for_all_locales(key)

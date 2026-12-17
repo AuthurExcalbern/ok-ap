@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
+import cv2
 from ok import TaskDisabledException, og
 from ok.core.start_controller import StartController
 from ok.ui.qt.kit.theme import Theme, theme
@@ -28,7 +29,7 @@ from src.home.orders.board import BoardScan
 from src.home.planner import Order
 from src.home.terminal import Rule, TerminalStore
 from src.route.default_scheduler import DefaultScheduler, PointResult
-from src.route.navigation import RoutePathBlocked
+from src.route.navigation import RouteInputReleaseError, RouteNavigationError, RoutePathBlocked
 from src.super_queue.model import PRODUCTION, Member, Plan, Schedule
 from src.super_queue.scheduler import Defer, Done, Entry, Yield
 from src.super_queue.store import TimingStore, legacy_plans, load_plan, save_plan
@@ -318,6 +319,54 @@ class HostCase(QueueFixture):
         self.assertFalse(q.state.runs)
         self.assertEqual(q.state.history[member.id].result, "failed")
         self.assertIsNone(q.select(time.time()))
+
+    def test_patrol_failure_checks_bond_after_cleanup_and_keeps_retry_budget(self):
+        member = Member("patrol", "demo", retries=1)
+        host = self.host
+        host._load(Plan((member,), production=False))
+        panel = cv2.imread(str(Path(__file__).resolve().parents[1] / "ok_templates/screenshot_20260925_001303.png"))
+        self.assertIsNotNone(panel)
+        host.next_frame = Mock(side_effect=[panel, object()])
+        host.box_of_screen = lambda *bounds: bounds
+        events = []
+
+        def patrol(folder):
+            try:
+                raise RouteNavigationError("lost position")
+            finally:
+                events.append("released")
+
+        host.run_patrol = patrol
+        host.click = lambda box: events.append(box)
+        run = host.queue.acquire(member.id, time.time())
+        with patch("src.tasks.onetime.super_queue_task.patrol_store") as store:
+            store.load.return_value = SimpleNamespace(directory=self.root, runnable=True)
+            host._run_member(run)
+        self.assertEqual(events, ["released", host.safe_box])
+        self.assertEqual(host.next_frame.call_count, 2)
+        self.assertEqual((run.phase, run.attempts), ("retry", 1))
+        host.ensure_main.assert_called_once()
+
+    def test_recovery_does_not_replay_a_task_or_disturb_protected_exits(self):
+        host = self.host
+        host.next_frame = Mock(return_value=object())
+        host.click = Mock()
+        host._load(Plan((self.member,), production=False))
+        self.child.run.side_effect = TimeoutError()
+        host._run_member(host.queue.acquire(self.member.id, time.time()))
+        self.child.run.assert_called_once()
+        host.next_frame.assert_called_once()
+        host.click.assert_not_called()
+        self.assertFalse(host.queue.state.runs)
+        self.assertEqual(host.queue.state.history[self.member.id].result, "failed")
+
+        for error in (TaskDisabledException, RouteInputReleaseError, ReviewRequired):
+            with self.subTest(error=error):
+                host._load(Plan((self.member,), production=False))
+                self.child.run.side_effect = error()
+                with self.assertRaises(error):
+                    host._run_member(host.queue.acquire(self.member.id, time.time()))
+                host.next_frame.assert_called_once()
 
     def test_hidden_entries_and_unarmed_launch(self):
         names = [n for _, n in config["onetime_tasks"]]
