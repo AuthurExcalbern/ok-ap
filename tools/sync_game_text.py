@@ -286,6 +286,7 @@ def ocr_examples(game: GameText, stages, maps):
                 for i, key in enumerate(signs, 70103)
             },
         },
+        "navigation": {"panel_exit": [word("ui_shortcut_text_back"), word("ui_shortcut_text_close")]},
         "resource_gathering": {
             "egg_name": [text("common_tab", 1006)],
             "gather_result": [word("ui_pageReward")],
@@ -348,6 +349,7 @@ def sync_text(cn: GameText, game: GameText, *, write: bool):
         },
         "home_production": {"hatch_card_prompt": [game.word("ui_eggSelectCard_tip_text_1")]},
         "login": {"resource_update": [game.word("notice_res_check_content")]},
+        "navigation": {"panel_exit": [game.word("common_window_1"), game.word("ui_challenge_retry_defeat_btn")]},
     }
     snapshot = {"cn": cn.version, game.server: game.version, "examples": examples, "exclusions": exclusions}
     check_ocr(examples, locale, exclusions=exclusions, write_maps=write)

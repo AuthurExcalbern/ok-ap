@@ -364,6 +364,12 @@
         "前往中央廣場"
       ]
     },
+    "navigation": {
+      "panel_exit": [
+        "返回",
+        "關閉"
+      ]
+    },
     "resource_gathering": {
       "egg_name": [
         "奇波蛋"
@@ -425,6 +431,12 @@
     "login": {
       "resource_update": [
         "是否確認開始檢測遊戲資源完整性？"
+      ]
+    },
+    "navigation": {
+      "panel_exit": [
+        "確認",
+        "重新挑戰"
       ]
     }
   }

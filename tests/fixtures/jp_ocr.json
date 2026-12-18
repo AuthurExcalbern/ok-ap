@@ -364,6 +364,12 @@
         "中央広場へ移動"
       ]
     },
+    "navigation": {
+      "panel_exit": [
+        "戻る",
+        "閉じる"
+      ]
+    },
     "resource_gathering": {
       "egg_name": [
         "キボのタマゴ"
@@ -425,6 +431,12 @@
     "login": {
       "resource_update": [
         "ゲームリソースの整合性のチェックを行いますか？"
+      ]
+    },
+    "navigation": {
+      "panel_exit": [
+        "確認",
+        "再挑戦"
       ]
     }
   }
