@@ -174,8 +174,32 @@ msgid "音游"
 msgstr "音遊"
 
 #: src/tasks/trigger/auto_minigame_task.py
-msgid "检测到已启用的小游戏时，自动完成祖赞卡之梯、音游或宝箱开锁。"
-msgstr "偵測到已啟用的小遊戲時，自動完成祖贊卡之梯、音遊或寶箱開鎖。"
+msgid "奇波好伙伴"
+msgstr "奇波好夥伴"
+
+#: src/tasks/trigger/auto_minigame_task.py
+msgid "检测到已启用的小游戏时，自动完成祖赞卡之梯、音游、宝箱开锁或奇波好伙伴。"
+msgstr "偵測到已啟用的小遊戲時，自動完成祖贊卡之梯、音遊、寶箱開鎖或奇波好夥伴。"
+
+#: src/tasks/trigger/auto_kibo_pair_task.py
+msgid "正在消奇波"
+msgstr "正在消奇波"
+
+#: src/tasks/trigger/auto_kibo_pair_task.py
+msgid "无解，新开一局"
+msgstr "無解，新開一局"
+
+#: src/tasks/trigger/auto_kibo_pair_task.py
+msgid "奇波好伙伴已停止"
+msgstr "奇波好夥伴已停止"
+
+#: src/tasks/trigger/auto_kibo_pair_task.py
+msgid "消奇波 剩 {cards} 张（计划 {pairs} 对）"
+msgstr "消奇波 剩 {cards} 張（計劃 {pairs} 對）"
+
+#: src/tasks/trigger/auto_kibo_pair_task.py
+msgid "消奇波 最后两张"
+msgstr "消奇波 最後兩張"
 
 #: src/tasks/trigger/auto_jenga_task.py
 msgid "正在对准图腾"

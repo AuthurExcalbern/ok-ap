@@ -174,8 +174,32 @@ msgid "音游"
 msgstr "リズムゲーム"
 
 #: src/tasks/trigger/auto_minigame_task.py
-msgid "检测到已启用的小游戏时，自动完成祖赞卡之梯、音游或宝箱开锁。"
-msgstr "有効にしたミニゲームを検出すると、ソザンカのはしご、リズムゲーム、宝箱の解錠を自動で進めます。"
+msgid "奇波好伙伴"
+msgstr "キボの相棒"
+
+#: src/tasks/trigger/auto_minigame_task.py
+msgid "检测到已启用的小游戏时，自动完成祖赞卡之梯、音游、宝箱开锁或奇波好伙伴。"
+msgstr "有効なミニゲームを検出したら、ソザンカのはしご・リズムゲーム・宝箱の解錠・キボの相棒を自動でクリアします。"
+
+#: src/tasks/trigger/auto_kibo_pair_task.py
+msgid "正在消奇波"
+msgstr "キボを消去中"
+
+#: src/tasks/trigger/auto_kibo_pair_task.py
+msgid "无解，新开一局"
+msgstr "手詰まり、新しいラウンドを開始"
+
+#: src/tasks/trigger/auto_kibo_pair_task.py
+msgid "奇波好伙伴已停止"
+msgstr "キボの相棒停止"
+
+#: src/tasks/trigger/auto_kibo_pair_task.py
+msgid "消奇波 剩 {cards} 张（计划 {pairs} 对）"
+msgstr "キボ消去：残り {cards} 枚（{pairs} 組を計画）"
+
+#: src/tasks/trigger/auto_kibo_pair_task.py
+msgid "消奇波 最后两张"
+msgstr "キボ消去：最後の 2 枚"
 
 #: src/tasks/trigger/auto_jenga_task.py
 msgid "正在对准图腾"
