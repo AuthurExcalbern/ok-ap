@@ -59,6 +59,7 @@ class SuperQueueTask(BaseRouteTask):
         self.queue_context: MemberSession | None = None
         self.progress = None
         self._capturing = False
+        self._preparing_member = False
         self._queue = None
         self._timing: TimingStore | None = None
         self.snapshot: State | None = None
@@ -72,6 +73,20 @@ class SuperQueueTask(BaseRouteTask):
         if self._capturing:
             return capture_manual_frame(self.executor.device_manager)
         return super().next_frame()
+
+    def _inspect_frame(self, frame):
+        # 归位时尚未开始移动，空帧交给页面循环跳过。路线运行时仍须立即中止。
+        if frame is None and self._preparing_member:
+            return
+        super()._inspect_frame(frame)
+
+    def _prepare_member(self):
+        self._logged_in = False
+        self._preparing_member = True
+        try:
+            self.ensure_main(time_out=self.start_ensure_main_timeout)
+        finally:
+            self._preparing_member = False
 
     def capture_point(self, area_id):
         # The editor may start on an already open regional map or on the ordinary HUD.
@@ -327,8 +342,7 @@ class SuperQueueTask(BaseRouteTask):
                 raise InvalidMember(m.target)
         except (KeyError, ValueError, OSError) as exc:
             raise InvalidMember(str(exc)) from exc
-        self._logged_in = False
-        self.ensure_main(time_out=self.start_ensure_main_timeout)
+        self._prepare_member()
         if m.kind == "route":
             self.run_route(plan)
         else:
@@ -337,8 +351,7 @@ class SuperQueueTask(BaseRouteTask):
 
     def _produce(self, ctx):
         state = terminal_store.read()
-        self._logged_in = False
-        self.ensure_main(time_out=self.start_ensure_main_timeout)
+        self._prepare_member()
         if state.deliver_after and state.delivery <= state.stock and not state.running and not state.stale:
             ctx.retry_allowed = False
             # Disarm before clicking. Always reopen the board and verify each current card.

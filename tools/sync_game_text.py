@@ -232,6 +232,11 @@ def ocr_examples(game: GameText, stages, maps):
             "activity_menu": [text("ui_top_bar", 2, "backTxt")],
             "skip_scene": [word("ui_plot_skip"), word("ui_repeat_skip")],
             "leave_map": [word("ui_cul_events_tips")],
+            "formation_button": [word("ui_cul_starting_choose_3")],
+            "shop_unavailable": [
+                word("Scenario_pageScenarioShop_1001"),
+                word("Cul104001_pageScenarioTravel_cul104001_1040"),
+            ],
             "claim": [word("ui_cul_101010_trail_desc_22")],
             "milestone_complete": [word("Cul104001_pageScenarioTravel_cul104001_1069")],
             "claimed": [word("ui_novicetask_alreadyreceived")],
@@ -286,6 +291,7 @@ def ocr_examples(game: GameText, stages, maps):
                 for i, key in enumerate(signs, 70103)
             },
         },
+        "navigation": {"panel_exit": [word("ui_shortcut_text_back"), word("ui_shortcut_text_close")]},
         "resource_gathering": {
             "egg_name": [text("common_tab", 1006)],
             "gather_result": [word("ui_pageReward")],
@@ -344,10 +350,16 @@ def sync_text(cn: GameText, game: GameText, *, write: bool):
             # 花会缘结之约与源千代共用活动类型和未选中图标。
             "event": [game.text("game_events", 60001)],
             "quest_prompt": [game.word("ui_cul_restart"), game.word("Cul104001_pageScenarioTravel_cul104001_1024")],
+            "formation_button": [
+                game.word("Cul104001_pageScenarioTravel_cul104001_1089"),
+                game.word("Cul104001_pageScenarioTravel_cul104001_1090"),
+            ],
+            "shop_unavailable": [game.word("Cul_Scenario_pageScenarioShop_btnCost")],
             "claim": [game.word("ui_novicetask_alreadyreceived")],
         },
         "home_production": {"hatch_card_prompt": [game.word("ui_eggSelectCard_tip_text_1")]},
         "login": {"resource_update": [game.word("notice_res_check_content")]},
+        "navigation": {"panel_exit": [game.word("common_window_1"), game.word("ui_challenge_retry_defeat_btn")]},
     }
     snapshot = {"cn": cn.version, game.server: game.version, "examples": examples, "exclusions": exclusions}
     check_ocr(examples, locale, exclusions=exclusions, write_maps=write)
