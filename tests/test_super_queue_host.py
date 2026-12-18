@@ -18,7 +18,7 @@ from ok.feature.FeatureSet import FeatureSet
 from ok.ui.qt.kit.theme import Theme, theme
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QListView
 
 from src.account import store as accounts
 from src.config import config
@@ -1287,10 +1287,22 @@ class GuiCase(QueueFixture):
             self.assertFalse(dlg.hint.isVisible())
         dlg.kind.setCurrentIndex(dlg.kind.findData("order"))
         self.qt_app.processEvents()
+        self.assertTrue(dlg.target_search.isVisible())
+        target_view = dlg.target.view()
+        self.assertIsInstance(target_view, QListView)
+        assert isinstance(target_view, QListView)
+        self.assertTrue(target_view.uniformItemSizes())
         self.assertTrue(dlg.kiln.isVisible())
         self.assertLess(dlg.quantity.geometry().bottom(), dlg.kiln.y())
+        dlg.target_search.setText("ruanmub")
+        self.assertEqual(dlg.target.currentData(), "350000")
+        self.assertTrue(dlg.ok_button.isEnabled())
+        dlg.target_search.setText("zzzz_nonexistent")
+        self.assertEqual(dlg.target.count(), 0)
+        self.assertFalse(dlg.ok_button.isEnabled())
         dlg.kind.setCurrentIndex(dlg.kind.findData("task"))
         self.qt_app.processEvents()
+        self.assertFalse(dlg.target_search.isVisible())
         self.assertTrue(dlg.options.isVisible())
         self.assertFalse(dlg.kiln.isVisible())
         self.assertEqual(dlg.pages.verticalScrollBar().maximum(), 0)
