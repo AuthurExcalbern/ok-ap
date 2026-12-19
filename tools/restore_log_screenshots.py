@@ -2,22 +2,22 @@
 """从已去重的日志 zip 中恢复完整截图文件集。
 
 用法:
-    python scripts/restore_log_screenshots.py <日志zip路径> [输出目录]
+    uv run --locked python tools/restore_log_screenshots.py <日志zip路径> [输出目录]
 
-zip 内应包含 screenshots_dedup_info.json（导出/上传日志时由
-src/patches/log_upload_patch.py 自动生成）。脚本会把 zip 全部内容解压到
+zip 内应包含 screenshots_dedup_info.json。脚本会把 zip 全部内容解压到
 输出目录，将去重时被删除的重复图片按原文件名恢复，并依据 _boxes.json
 侧车信息重绘 _boxed.png（新版 zip 不再保存画框大图）。
 
 示例:
-    python scripts/restore_log_screenshots.py C:\\Downloads\\20260803-154650-ok-ef-log.zip
+    uv run --locked python tools/restore_log_screenshots.py logs/example.zip
 """
 
 import argparse
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.patches.log_zip_dedup import (
     DEDUP_INFO_FILENAME,

@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, patch
 
 import cv2
-import polib
 from ok import og
 from ok.core.start_controller import StartController
 from ok.ui.qt.kit.buttons import Button
@@ -22,6 +21,7 @@ from PySide6.QtGui import QFocusEvent, QKeyEvent, QPixmap
 from PySide6.QtWidgets import QApplication, QLineEdit, QListView, QMenu
 
 from src.config import config
+from src.core.i18n import ensure_mo_compiled, load_catalogs, mo_path_for, read_mo
 from src.data.home_forging import (
     EQUIPMENT_OPTION_GROUPS,
     EQUIPMENT_OPTION_LABELS,
@@ -1867,15 +1867,16 @@ class ForgeCascadeAndLocaleTests(unittest.TestCase):
             | set(FORGING_OPTION_LABELS.values())
             | set(EQUIPMENT_OPTION_LABELS.values())
         )
-        for locale in ("zh_CN", "zh_TW", "en_US", "es_ES", "ja_JP", "ko_KR"):
+        ensure_mo_compiled()
+        all_catalogs = load_catalogs()
+        for locale, catalog in all_catalogs.items():
             with self.subTest(locale=locale):
-                po = polib.pofile(f"i18n/{locale}/LC_MESSAGES/ok.po")
-                catalog = {entry.msgid: entry.msgstr for entry in po if entry.msgid}
+                compiled = read_mo(mo_path_for(locale))
                 missing = sorted(msgid for msgid in required_msgids if not catalog.get(msgid))
                 self.assertEqual(missing, [], f"Missing or empty translations in {locale}: {missing[:5]}")
+                self.assertEqual(catalog, compiled)
 
-        ja_po = polib.pofile("i18n/ja_JP/LC_MESSAGES/ok.po")
-        ja_catalog = {entry.msgid: entry.msgstr for entry in ja_po if entry.msgid}
+        ja_catalog = all_catalogs["ja_JP"]
         self.assertEqual(
             {slot: ja_catalog[slot] for slot in ("武器", "上装", "下装", "头饰", "手饰")},
             {
