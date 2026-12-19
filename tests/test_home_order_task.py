@@ -1,7 +1,7 @@
 import json
 import unittest
 from collections import Counter
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -454,7 +454,6 @@ class ScheduleTests(unittest.TestCase):
         panel.has_red_ingredient_count = Mock(return_value=False)
         panel.on_building = Mock(return_value=True)
         panel.count_idle_slots = Mock(side_effect=[4, 3, 3])
-        panel.slot_quantity = Mock(return_value=1)
         task.active_time.return_value = 0
         panel._quantity = Mock(return_value=1)
         task.loop.side_effect = [[one, three, one], [one, one], [one, one]]
@@ -513,13 +512,19 @@ class ScheduleTests(unittest.TestCase):
         panel.start_batch.assert_not_called()
         panel.task.click.assert_not_called()
 
-    def test_partial_batch_is_never_counted_as_full_output(self):
+    def test_only_a_fully_idle_queue_allows_a_replacement_start(self):
         panel = Mock()
-        panel.task.loop.return_value = [object()]
-        panel.slot_progress.return_value = ("2", 8)
-        panel.task.active_time.return_value = 3
-        job = Running(Batch(350006, 8, ((300000, 1),)), 0, 0.0)
-        self.assertEqual(Workshop(panel).remaining(job), 6)
+        worker = Workshop(panel)
+        for free in range(5):
+            panel.read_queue.return_value = object(), free
+            self.assertEqual(worker.idle(), free == 4)
+        panel.task.click.assert_not_called()
+
+    def test_unreadable_queue_cannot_authorize_replacement_production(self):
+        panel = Mock()
+        panel.read_queue.side_effect = HomeReadError("queue changed")
+        with self.assertRaises(HomeReadError):
+            Workshop(panel).idle()
         panel.task.click.assert_not_called()
 
     def test_order_start_does_not_repeat_during_the_confirmation_interval(self):
@@ -552,11 +557,10 @@ class ScheduleTests(unittest.TestCase):
         panel.has_red_ingredient_count = Mock(return_value=False)
         panel._quantity = Mock(side_effect=[1, 3, 3])
         panel.count_idle_slots = Mock(side_effect=[3, 3, 3, 2, 2])
-        panel.slot_quantity = Mock(return_value=3)
         job = Batch(351000, 5, ((301000, 3),))
         result = Workshop(panel).enqueue(job)
         self.assertEqual(result, Running(Batch(351000, 3, job.inputs), 1, 81.5))
-        panel.slot_quantity.assert_called_once_with(ANY, 1)
+        self.assertEqual([c.args for c in task.click.call_args_list], [(0.765, 0.762), (0.820, 0.839)])
         self.assertEqual([c.args[0] for c in task.send_key.call_args_list], ["5", "enter"])
 
     def test_order_rechecks_empty_slot_count_before_start(self):
@@ -630,7 +634,9 @@ class JapaneseOrderScreenTests(unittest.TestCase):
         )
 
     def test_real_inventory_quantity_ocr_and_default_switches(self):
-        self.assertEqual(self.task.default_config, {"提交普通订单": False, "使用元素石炉转换": False})
+        self.assertEqual(
+            self.task.default_config, {"提交普通订单": False, "使用元素石炉转换": False, "自动开始制作并提交": True}
+        )
         bag = HomeInventory(self.task)
         frame = fixture_frame("inventory.jpg", 167, 160)
         self.task.loop = Mock(return_value=[None])

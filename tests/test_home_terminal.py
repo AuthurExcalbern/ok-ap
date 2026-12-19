@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, patch
 
 import cv2
-from ok import og
+from ok import TaskDisabledException, og
 from ok.core.start_controller import StartController
 from ok.ui.qt.kit.buttons import Button
 from ok.ui.qt.kit.dialogs import Dialog
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QApplication, QLineEdit, QListView, QMenu
 
 from src.config import config
 from src.core.i18n import ensure_mo_compiled, load_catalogs, mo_path_for, read_mo
+from src.data.home_buildings import HomeBuilding
 from src.data.home_forging import (
     EQUIPMENT_OPTION_GROUPS,
     EQUIPMENT_OPTION_LABELS,
@@ -65,18 +66,21 @@ from src.home.terminal import (
     MAX_EQUIP_QUANTITY,
     EquipRequest,
     Rule,
+    Slot,
     TerminalState,
     TerminalStore,
     terminal_store,
 )
-from src.home.workshop import Running, Workshop
+from src.home.workshop import Running
 from src.image.home_recipes import product_grade
+from src.interaction.mouse import InputFocusError
 from src.patches.cascade_dropdown_patch import GroupedDropDownEditor
 from src.super_queue.model import Member, Plan
 from src.super_queue.scheduler import Scheduler, State
+from src.tasks.onetime.daily_task import DailyTask
 from src.tasks.onetime.home_inventory_task import HomeInventoryTask, HomeProductionTask
 from src.tasks.onetime.home_order_task import HomeOrderTask
-from src.tasks.queue_members import MemberSession
+from src.tasks.queue_members import MemberSession, ReviewRequired
 
 WOOD, BOARD, CARVING = 300000, 350000, 1200001
 STONE, BRICK = 301000, 351000
@@ -171,7 +175,7 @@ class TerminalPlanningTests(unittest.TestCase):
             state.request(key, 1)
         self.assertEqual(state.schedule().production, {MEATBALLS: 1, LOW: 1})
 
-    def test_mixed_grades_are_credited_only_once_to_the_active_priority(self):
+    def test_grade_specific_requests_take_their_stack_once_then_priorities_share_the_net_gain(self):
         state = TerminalState()
         state.snapshot({MEATBALLS: 7})
         state.request(MEATBALLS, 1)
@@ -179,16 +183,12 @@ class TerminalPlanningTests(unittest.TestCase):
         state.request(LOW, 1)
         state.running[HIGH] = 3
         state.snapshot({MEATBALLS: 8, 9004204: 2})
-        self.assertEqual([r.item for r in state.pending], [MEATBALLS, LOW])
-        self.assertFalse(state.running)
+        self.assertEqual([(r.item, r.done) for r in state.pending], [(HIGH, 2), (LOW, 0)])
         self.assertEqual(state.delta, {MEATBALLS: 1, 9004204: 2})
         state.snapshot({MEATBALLS: 9, 9004204: 3})
-        self.assertEqual([r.item for r in state.pending], [LOW])
-        state.uncertain[LOW] = 1
-        state.snapshot({MEATBALLS: 9, 9004204: 4})
-        self.assertFalse(state.pending or state.uncertain)
+        self.assertFalse(state.unsettled)
 
-    def test_priority_threshold_uses_all_grades_but_resume_requires_exact_total(self):
+    def test_priority_credits_both_requests_even_when_only_one_serving_was_started(self):
         state = TerminalState()
         state.rules[HIGH] = Rule(5, 2)
         state.snapshot({MEATBALLS: 2, 9004205: 3})
@@ -197,11 +197,51 @@ class TerminalPlanningTests(unittest.TestCase):
         state.snapshot({MEATBALLS: 1, 9004205: 3})
         state.replenish(set())
         self.assertEqual(state.pending[0].item, HIGH)
-        state.running[HIGH] = 2
-        state.snapshot({MEATBALLS: 2, 9004205: 5}, verified_only=True)
-        self.assertEqual(state.running, {HIGH: 2})
-        state.snapshot({MEATBALLS: 3, 9004205: 6}, verified_only=True)
-        self.assertFalse(state.running or state.pending)
+        state.request(HIGH, 1)
+        state.running[HIGH] = 1
+        self.assertFalse(state.snapshot({MEATBALLS: 2, 9004205: 5}))
+        self.assertFalse(state.unsettled)
+        self.assertEqual(state.delta, {MEATBALLS: 1, 9004205: 2})
+
+    def test_priority_uses_signed_total_across_all_grades_even_without_a_matching_start(self):
+        state = TerminalState()
+        state.snapshot({MEATBALLS: 3})
+        state.request(HIGH, 2)
+        state.snapshot({MEATBALLS: 1, 9004204: 3})
+        self.assertEqual(state.pending[0].done, 1)
+        state.snapshot({MEATBALLS: 1, 9004204: 4})
+        self.assertFalse(state.pending)
+
+    def test_one_stack_cannot_be_spent_on_both_fixed_and_flexible_requests(self):
+        state = TerminalState()
+        state.snapshot({MEATBALLS: 1})
+        state.request(MEATBALLS, 1)
+        state.request(HIGH, 2)
+        state.running.update({MEATBALLS: 90, HIGH: 80})
+        self.assertEqual(state.snapshot({MEATBALLS: 3}), {HIGH: 1})
+        self.assertEqual((state.stock, state.delta), ({MEATBALLS: 3}, {MEATBALLS: 2}))
+        self.assertEqual([(r.item, r.done) for r in state.pending], [(HIGH, 1)])
+        self.assertEqual(state.snapshot({MEATBALLS: 3}), {HIGH: 1})
+        self.assertFalse(state.snapshot({MEATBALLS: 4}))
+        self.assertFalse(state.unsettled)
+
+    def test_exact_request_after_a_grade_loss_owns_only_subsequent_gains(self):
+        for start in (False, True):
+            with self.subTest(start=start):
+                state = TerminalState()
+                state.snapshot({MEATBALLS: 3})
+                state.request(HIGH, 3)
+                state.snapshot({MEATBALLS: 1, 9004204: 3})
+                state.request(MEATBALLS, 1)
+                if start:
+                    state.reserve_start(MEATBALLS, 1)
+                state.snapshot({MEATBALLS: 1, 9004204: 3})
+                self.assertEqual([r.done for r in state.pending], [1, 0])
+                for _ in range(2):
+                    state.snapshot({MEATBALLS: 2, 9004204: 3})
+                    self.assertEqual([(r.item, r.done) for r in state.pending], [(HIGH, 1)])
+                state.snapshot({MEATBALLS: 2, 9004204: 5})
+                self.assertFalse(state.unsettled)
 
     def test_all_backpack_outputs_are_selectable_including_variants(self):
         self.assertEqual(len(ITEM_RECIPES), 324)
@@ -234,24 +274,102 @@ class TerminalPlanningTests(unittest.TestCase):
         self.assertEqual(state.preview(BOARD, 1).missing, {WOOD: 3})
         self.assertEqual(state.stock, {CARVING: 50, BOARD: 3, WOOD: 6})
 
-    def test_consume_each_gain_once_and_keep_negative_changes(self):
+    def test_request_credit_and_shortfall_are_independent_of_started_quantity(self):
+        for expected in (1, 4, 380, 99999):
+            with self.subTest(expected=expected):
+                state = TerminalState()
+                state.snapshot({BOARD: 17, WOOD: 9})
+                state.request(BOARD, 3)
+                state.queue_order("next", BOARD, 4)
+                state.running[BOARD] = expected
+                self.assertEqual(state.snapshot({BOARD: 22}, verified_only=True), {BOARD: 2})
+                self.assertEqual(state.stock, {BOARD: 22})
+                self.assertEqual(state.delta, {BOARD: 5, WOOD: -9})
+                self.assertEqual([(r.owner, r.done) for r in state.pending], [("next", 2)])
+                self.assertFalse(state.snapshot({BOARD: 24}))
+                self.assertEqual(state.delta, {BOARD: 7, WOOD: -9})
+                self.assertFalse(state.unsettled)
+                self.assertIsNone(state.wave_stock)
+                self.assertFalse(state.request_base)
+
+    def test_receiving_the_final_product_releases_all_its_unfinished_intermediates(self):
+        state = TerminalState()
+        state.snapshot({WOOD: 15, CARVING: 8})
+        state.request(CARVING, 1)
+        state.running[BOARD] = 500
+        self.assertFalse(state.snapshot({WOOD: 15, CARVING: 9}))
+        self.assertFalse(state.unsettled)
+        self.assertEqual(state.delta, {CARVING: 1})
+
+    def test_first_scan_never_credits_a_request_without_a_pre_start_snapshot(self):
+        state = TerminalState()
+        state.request(BOARD, 3)
+        state.reserve_start(BOARD, 3)
+        state.snapshot({BOARD: 8})
+        self.assertEqual(state.pending[0].done, 0)
+        self.assertEqual(state.uncertain, {BOARD: 3})
+        self.assertFalse(state.delta)
+
+    def test_unknown_start_blocks_replay_only_while_the_real_shortfall_remains(self):
         state = TerminalState()
         state.snapshot({BOARD: 10, WOOD: 42})
-        self.assertFalse(state.delta)
         state.request(BOARD, 3)
         state.request(BOARD, 4)
-        state.running[BOARD] = 5
+        state.uncertain[BOARD] = 500
         state.snapshot({BOARD: 14})
         self.assertEqual(state.delta, {BOARD: 4, WOOD: -42})
-        self.assertEqual(state.running, {BOARD: 1})
+        self.assertEqual(state.uncertain, {BOARD: 3})
         self.assertEqual([(r.quantity, r.done) for r in state.requests], [(4, 1)])
         state.snapshot({BOARD: 11})
-        self.assertEqual(state.delta, {BOARD: -3})
-        self.assertEqual(state.running, {BOARD: 1})
-        self.assertEqual([(r.quantity, r.done) for r in state.requests], [(4, 1)])
+        self.assertEqual(state.pending[0].done, 0)
         state.snapshot({BOARD: 14})
-        self.assertFalse(state.requests)
-        self.assertFalse(state.running)
+        self.assertEqual(state.pending[0].done, 1)
+        state.snapshot({BOARD: 17})
+        self.assertFalse(state.unsettled)
+
+    def test_reduced_stock_does_not_create_progress_when_recovered(self):
+        state = TerminalState()
+        state.snapshot({BOARD: 10})
+        state.request(BOARD, 3)
+        for count, done in ((7, 0), (10, 0), (12, 2), (11, 1), (12, 2)):
+            state.snapshot({BOARD: count})
+            self.assertEqual(state.pending[0].done, done)
+        state.snapshot({BOARD: 13})
+        self.assertFalse(state.pending)
+
+    def test_start_uses_latest_pre_click_stock_including_losses_before_production(self):
+        state = TerminalState()
+        state.snapshot({BOARD: 10})
+        state.request(BOARD, 3)
+        state.snapshot({BOARD: 8})
+        state.reserve_start(BOARD, 7)
+        self.assertEqual(state.wave_stock, {BOARD: 8})
+        state.snapshot({BOARD: 11})
+        self.assertEqual(state.delta, {BOARD: 3})
+        self.assertFalse(state.unsettled)
+
+    def test_start_does_not_turn_a_grade_exchange_into_a_new_serving(self):
+        state = TerminalState()
+        state.snapshot({MEATBALLS: 2})
+        state.request(HIGH, 2)
+        state.snapshot({9004204: 2})
+        state.reserve_start(HIGH, 1)
+        state.snapshot({9004204: 2})
+        self.assertEqual(state.pending[0].done, 0)
+        state.snapshot({MEATBALLS: 2, 9004204: 2})
+        self.assertFalse(state.unsettled)
+
+    def test_flexible_start_after_loss_does_not_debit_an_exact_partial_receipt_twice(self):
+        state = TerminalState()
+        state.snapshot({MEATBALLS: 2, 9004204: 2})
+        state.request(MEATBALLS, 3)
+        state.request(HIGH, 2)
+        state.snapshot({MEATBALLS: 3})
+        state.reserve_start(HIGH, 1)
+        state.snapshot({MEATBALLS: 3})
+        self.assertEqual([r.done for r in state.pending], [1, 0])
+        state.snapshot({MEATBALLS: 3, 9004204: 1})
+        self.assertEqual([r.done for r in state.pending], [1, 1])
 
     def test_rules_use_strict_threshold_and_fixed_quantity_once_per_operation(self):
         state = TerminalState()
@@ -301,6 +419,71 @@ class TerminalPlanningTests(unittest.TestCase):
         state.order({}, kiln=False)
         self.assertEqual([r.source for r in state.pending], ["manual", "rule", "queue"])
         self.assertEqual(state.pending[-1].owner, "member")
+
+    def test_replacing_partial_board_does_not_recycle_its_gain_into_manual_work(self):
+        state = TerminalState()
+        card = Order(BOARD, 70)
+        state.snapshot({BOARD: 65})
+        state.order({BOARD: 70}, kiln=False, followup=[card])
+        state.request(BOARD, 1)
+        state.snapshot({BOARD: 67})
+        self.assertEqual(state.pending[0].done, 2)
+        for _ in range(2):
+            state.order({BOARD: 70}, kiln=False, followup=[card])
+            state.snapshot({BOARD: 67})
+            self.assertEqual(
+                [(r.source, r.done, r.remaining) for r in state.pending], [("manual", 0, 1), ("board", 0, 2)]
+            )
+        state.snapshot({BOARD: 68})
+        self.assertEqual([(r.source, r.remaining) for r in state.pending], [("board", 2)])
+        state.snapshot({BOARD: 70})
+        self.assertTrue(state.ready_to_deliver)
+        self.assertFalse(state.pending)
+
+    def test_removing_a_credited_board_keeps_only_the_flexible_requests_own_credit(self):
+        state = TerminalState()
+        state.snapshot({})
+        state.order({MEATBALLS: 4}, kiln=False)
+        state.request(HIGH, 3)
+        stock = {MEATBALLS: 2, 9004204: 1}
+        state.snapshot(stock)
+        self.assertEqual([r.done for r in state.pending], [2, 1])
+        state.order({}, kiln=False)
+        state.snapshot(stock)
+        self.assertEqual([(r.item, r.done) for r in state.pending], [(HIGH, 1)])
+
+    def test_absolute_board_deficit_credits_other_owners_without_reordering_them(self):
+        state = TerminalState()
+        state.snapshot({BOARD: 68})
+        state.queue_order("first", BOARD, 1)
+        state.order({BOARD: 70}, kiln=True, followup=[Order(BOARD, 70)])
+        state.snapshot({BOARD: 67})
+        self.assertEqual([(r.owner, r.remaining) for r in state.pending], [("first", 1), ("", 2)])
+        self.assertTrue(state.pending[-1].kiln)
+        state.snapshot({BOARD: 68})
+        self.assertEqual([r.remaining for r in state.pending], [1, 1])
+        state.snapshot({BOARD: 69})
+        self.assertEqual([(r.source, r.remaining) for r in state.pending], [("board", 1)])
+        state.snapshot({BOARD: 70})
+        self.assertTrue(state.ready_to_deliver)
+
+    def test_board_initially_covered_by_manual_work_can_develop_a_shortfall_before_delivery(self):
+        state = TerminalState()
+        state.snapshot({BOARD: 68})
+        state.request(BOARD, 2)
+        state.order({BOARD: 70}, kiln=True)
+        self.assertEqual([r.source for r in state.pending], ["manual"])
+        state.snapshot({BOARD: 67})
+        self.assertEqual([(r.source, r.remaining) for r in state.pending], [("manual", 2), ("board", 1)])
+        self.assertTrue(state.pending[-1].kiln)
+        self.assertFalse(state.deliver_after)
+        state.snapshot({BOARD: 70})
+        self.assertFalse(state.pending)
+        state.snapshot({})
+        self.assertFalse(state.pending)
+        state.request(BOARD, 1)
+        state.snapshot({})
+        self.assertEqual([(r.source, r.remaining) for r in state.pending], [("manual", 1)])
 
     def test_cancel_clears_requests_and_reservations_preserving_rules(self):
         state = TerminalState()
@@ -396,14 +579,91 @@ class StoreTests(unittest.TestCase):
             state.request(BOARD, 4)
             state.snapshot({BOARD: 9})
         data = json.loads(self.store.path.read_text(encoding="utf8"))
+        data.pop("request_base")
+        data.pop("wave_stock")
+        data["requests"][0].pop("baseline")
         data["requests"].insert(0, {"item": BRICK, "quantity": 2, "source": "rule", "done": 2})
         self.store.path.write_text(json.dumps(data), encoding="utf8")
-        self.assertEqual(self.store.read(), state)
+        self.assertEqual(self.store.read().requests, [replace(r, baseline=None) for r in state.requests])
         with self.store.edit() as update:
             update.snapshot({BOARD: 12})
         saved = json.loads(self.store.path.read_text(encoding="utf8"))
         self.assertEqual(saved["requests"], [])
         self.assertEqual(self.store.read().rules, state.rules)
+
+    def test_partial_restart_preserves_stock_and_original_baseline_without_recycling_gains(self):
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 7})
+            state.request(BOARD, 2)
+            state.request(BOARD, 3)
+            state.running[BOARD] = 20
+            state.snapshot({BOARD: 10, BRICK: 5})
+        with TerminalStore(self.store.path).edit() as state:
+            self.assertEqual(state.stock, {BOARD: 10, BRICK: 5})
+            self.assertEqual(state.wave_stock, {BOARD: 7})
+            self.assertFalse(state.needs_refresh)
+            state.request(BRICK, 1)
+            state.snapshot({BOARD: 9, BRICK: 5})
+            self.assertEqual([r.done for r in state.pending], [0, 0])
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 10, BRICK: 5})
+            self.assertEqual([r.done for r in state.pending], [1, 0])
+            state.snapshot({BOARD: 12, BRICK: 6})
+            self.assertFalse(state.unsettled)
+
+    def test_later_exact_grades_cannot_take_a_previous_flexible_receipt_even_after_restart(self):
+        with self.store.edit() as state:
+            state.snapshot({})
+            state.request(HIGH, 3)
+            state.running[HIGH] = 3
+            state.snapshot({MEATBALLS: 1})
+            state.request(MEATBALLS, 1)
+            state.queue_order("next", MEATBALLS, 1)
+        for count, done in ((1, [1, 0, 0]), (0, [0, 0, 0]), (1, [1, 0, 0]), (2, [1, 0]), (2, [1, 0]), (3, [1])):
+            with self.subTest(count=count), TerminalStore(self.store.path).edit() as state:
+                state.snapshot({MEATBALLS: count})
+                self.assertEqual([r.done for r in state.pending], done)
+        with self.store.edit() as state:
+            state.snapshot({MEATBALLS: 3, 9004204: 2})
+            self.assertFalse(state.unsettled)
+
+    def test_legacy_exact_request_preserves_an_existing_flexible_receipt_and_board_kiln(self):
+        with self.store.edit() as state:
+            state.snapshot({})
+            state.request(HIGH, 3)
+            state.snapshot({MEATBALLS: 1})
+            state.order({MEATBALLS: 2}, kiln=True, followup=[Order(MEATBALLS, 2)])
+        data = json.loads(self.store.path.read_text(encoding="utf8"))
+        data.pop("delivery_kiln")
+        for request in data["requests"]:
+            request.pop("baseline")
+        self.store.path.write_text(json.dumps(data), encoding="utf8")
+        with self.store.edit() as state:
+            state.snapshot({MEATBALLS: 1})
+            self.assertEqual([(r.item, r.done) for r in state.pending], [(HIGH, 1), (MEATBALLS, 0)])
+            state.snapshot({MEATBALLS: 2})
+            self.assertTrue(state.ready_to_deliver)
+        with self.store.edit() as state:
+            state.snapshot({MEATBALLS: 1})
+            self.assertTrue(state.pending[-1].kiln)
+            self.assertEqual(state.pending[-1].remaining, 1)
+
+    def test_armed_board_can_recover_a_lost_product_without_rearming_a_partial_delivery(self):
+        cards = [Order(BOARD, 35), Order(BOARD, 35)]
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 70})
+            state.order({BOARD: 70}, kiln=True, followup=cards)
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 69})
+            self.assertEqual([(r.source, r.remaining, r.kiln) for r in state.pending], [("board", 1, True)])
+            self.assertEqual(state.delivery_orders, cards)
+            state.snapshot({BOARD: 70})
+            self.assertTrue(state.ready_to_deliver)
+            state.confirm_delivery(cards[0])
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 34})
+            self.assertFalse(state.pending or state.deliver_after)
+            self.assertEqual(state.delivery_orders, cards[1:])
 
     def test_legacy_delivery_count_is_not_permission_to_click_an_unknown_card(self):
         with self.store.edit() as state:
@@ -434,6 +694,28 @@ class StoreTests(unittest.TestCase):
             self.fail("Corrupt state must not be overwritten")
         self.assertEqual(self.store.path.read_text(encoding="utf8"), "broken")
 
+    def test_legacy_slots_identify_buildings_until_each_product_is_received_or_cancelled(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 12, STONE: 6})
+            state.request(BOARD, 2)
+            state.request(BRICK, 1)
+            state.slots = [
+                Slot("workbench", 0, BOARD, 1, state.updated, state.updated),
+                Slot("workbench", 1, BOARD, 1, state.updated, state.updated),
+                Slot("furnace", 0, BRICK, 1, state.updated, state.updated),
+            ]
+        legacy = json.loads(self.store.path.read_text(encoding="utf8"))
+        legacy.pop("running_buildings")
+        self.store.path.write_text(json.dumps(legacy), encoding="utf8")
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 6, STONE: 3, BOARD: 1, BRICK: 1})
+        partial = self.store.read()
+        self.assertFalse(partial.slots)
+        self.assertEqual(partial.running_buildings, {BOARD: {"workbench": 1}})
+        with self.store.edit() as state:
+            state.cancel_pending()
+        self.assertFalse(self.store.read().running_buildings)
+
     def test_reject_invalid_persisted_inputs_before_triggering_production(self):
         with self.store.edit() as state:
             state.snapshot({WOOD: 21})
@@ -441,6 +723,16 @@ class StoreTests(unittest.TestCase):
         valid = json.loads(self.store.path.read_text(encoding="utf8"))
         for invalid in (
             {"delta": {BOARD: "5"}},
+            {"request_base": {BOARD: -1}},
+            {"requests": [{"item": BOARD, "quantity": 1, "source": "manual", "baseline": -1}]},
+            {"requests": [{"item": HIGH, "quantity": 1, "source": "manual", "baseline": 2}]},
+            {"delivery_kiln": "false"},
+            {"wave_stock": {BOARD: -1}},
+            {"wave_stock": "bad snapshot"},
+            {"running_buildings": []},
+            {"running_buildings": {BOARD: {"workbench": 1}}},
+            {"running": {BOARD: 2}, "running_buildings": {BOARD: {"furnace": 1}}},
+            {"running": {BOARD: 2}, "running_buildings": {BOARD: {"workbench": 0}}},
             {"rules": {BOARD: {"threshold": 5, "quantity": 4, "enabled": "false"}}},
             {"updated": -1},
             {"equip_stock": {str(BOARD): 1}},
@@ -501,7 +793,7 @@ class RunnerTests(unittest.TestCase):
         self.claim = self.enterContext(patch("src.home.scheduler.claim_home"))
         self.scan = self.enterContext(patch("src.home.scheduler.HomeInventory")).return_value.scan
         self.worker = Mock()
-        self.worker.remaining.return_value = 0
+        self.worker.idle.return_value = True
         self.worker.enqueue.side_effect = self._enqueue
         self.runner._open = Mock(return_value=self.worker)
         self.nav = Mock(MAX_SCROLLS=1)
@@ -521,7 +813,6 @@ class RunnerTests(unittest.TestCase):
             state.request(CARVING, 1)
             state.request(BRICK, 2)
         self.scan.side_effect = [Counter({BOARD: 5, BRICK: 2}), Counter({CARVING: 1, BRICK: 2})]
-        self.worker.remaining.side_effect = [1, 0, 0, 0, 0]
         self.runner.run()
         self.assertCountEqual(self.started[:3], [(BOARD, 3), (BOARD, 2), (BRICK, 2)])
         self.assertEqual(self.started[3:], [(CARVING, 1)])
@@ -547,7 +838,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.scan.call_count, 3)
         self.assertFalse(self.store.read().pending)
 
-    def test_manual_refresh_collects_before_one_scan_and_applies_rules(self):
+    def test_inventory_can_stop_after_one_scan_and_applying_rules(self):
         with self.store.edit() as state:
             state.snapshot({BOARD: 51})
             state.rules[BOARD] = Rule(50, 1)
@@ -560,6 +851,7 @@ class RunnerTests(unittest.TestCase):
 
         self.scan.side_effect = scan
         task = HomeInventoryTask(Mock(), Mock(tr=str))
+        task.config = {"自动开始制作": False}
         with patch("src.tasks.onetime.home_inventory_task.TerminalRunner", return_value=self.runner) as runner:
             task.run()
         runner.assert_called_once_with(task)
@@ -567,6 +859,226 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(self.started)
         self.assertEqual(self.store.read().pending[0].item, BOARD)
         self.assertEqual(self.store.read().rules[BOARD], Rule(50, 1))
+
+    def test_inventory_defaults_to_crafting_with_one_restock_per_run(self):
+        with self.store.edit() as state:
+            state.rules[BOARD] = Rule(50, 1)
+        self.scan.side_effect = [{WOOD: 6}, {WOOD: 3, BOARD: 1}]
+        task = HomeInventoryTask(Mock(), Mock(tr=str))
+        self.assertIs(task.default_config["自动开始制作"], True)
+        with patch("src.tasks.onetime.home_inventory_task.TerminalRunner", return_value=self.runner):
+            task.run()
+        self.assertEqual(self.started, [(BOARD, 1)])
+        self.assertEqual(self.scan.call_count, 2)
+        self.assertFalse(self.store.read().pending)
+        self.assertEqual(task.completed_runs, 1)
+
+    def test_external_receipt_finishing_other_work_allows_restock_on_the_next_run(self):
+        with self.store.edit() as state:
+            state.rules[BOARD] = Rule(100, 2)
+            state.request(BRICK, 1)
+        stock = {BOARD: 2, BRICK: 1, WOOD: 6}
+        self.scan.side_effect = [{WOOD: 6}, {BOARD: 2}, stock, stock]
+        self.runner.run(refresh=True)
+        self.assertEqual(self.started, [(BOARD, 2)])
+        self.assertEqual(self.store.read().issued, [BOARD])
+        finished = TerminalRunner(self.task, self.store).refresh()
+        self.assertFalse(finished.pending or finished.issued)
+        next_run = TerminalRunner(self.task, self.store).refresh()
+        self.assertEqual([(r.item, r.quantity, r.source) for r in next_run.pending], [(BOARD, 2, "rule")])
+
+    def test_legacy_issued_rule_without_any_work_does_not_suppress_a_new_run(self):
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 2})
+            state.rules[BOARD] = Rule(100, 2)
+            state.issued = [BOARD]
+        self.scan.return_value = {BOARD: 2}
+        state = self.runner.refresh()
+        self.assertEqual([(r.item, r.source) for r in state.pending], [(BOARD, "rule")])
+
+    def test_restock_survives_rebuilt_runners_until_the_last_external_receipt(self):
+        with self.store.edit() as state:
+            state.rules[BOARD] = Rule(100, 2)
+            state.request(BRICK, 1)
+        self.scan.side_effect = [{}, {BOARD: 2}, {BOARD: 2}, {BOARD: 2, BRICK: 1}, {BOARD: 2, BRICK: 1}]
+        self.runner.refresh()
+        for _ in range(2):
+            state = TerminalRunner(self.task, self.store).refresh()
+            self.assertEqual([r.item for r in state.pending], [BRICK])
+        self.assertFalse(self.runner.refresh().pending)
+        self.assertEqual([r.item for r in self.runner.refresh().pending], [BOARD])
+
+    def test_inventory_scans_without_waiting_for_slots_and_does_not_start_another_request(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 3, STONE: 3})
+            state.request(BOARD, 1)
+        self.runner.advance(threshold=0)
+        with self.store.edit() as state:
+            state.request(BRICK, 1)
+        self.nav.ensure_list.reset_mock()
+        self.scan.return_value = {BOARD: 1, STONE: 3}
+        task = HomeInventoryTask(Mock(), Mock(tr=str))
+        task.config = {"自动开始制作": False}
+        with patch("src.tasks.onetime.home_inventory_task.TerminalRunner", return_value=self.runner):
+            task.run()
+        self.nav.ensure_list.assert_not_called()
+        self.claim.assert_called_once()
+        self.scan.assert_called_once()
+        self.assertEqual(self.started, [(BOARD, 1)])
+        result = self.store.read()
+        self.assertFalse(result.running or result.slots or result.stale)
+        self.assertEqual([r.item for r in result.pending], [BRICK])
+
+    def test_refresh_on_restart_writes_partial_inventory_without_moving_the_baseline(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 9, BOARD: 4})
+            state.request(BOARD, 3)
+        self.runner.advance(threshold=0)
+        before = self.store.read()
+        self.scan.side_effect = [{BOARD: 4}, {BOARD: 5}, {BOARD: 7}]
+        for count in (4, 5):
+            current = self.runner.refresh()
+            self.assertEqual(current.wave_stock, before.stock)
+            self.assertEqual(current.stock, {BOARD: count})
+            self.assertEqual(current.pending[0].done, count - 4)
+            self.assertFalse(current.stale)
+        self.runner.run(refresh=True)
+        self.assertEqual(self.started, [(BOARD, 3)])
+        self.assertEqual(self.scan.call_count, 3)
+        result = self.store.read()
+        self.assertEqual(result.delta[BOARD], 3)
+        self.assertFalse(result.unsettled)
+
+    def test_confirmed_counts_without_slots_are_rechecked_without_restarting(self):
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 4})
+            state.request(BOARD, 2)
+            state.running[BOARD] = 2
+        self.scan.side_effect = [{BOARD: 5}, {BOARD: 6}]
+        self.runner.run()
+        self.assertEqual(self.scan.call_count, 2)
+        self.nav.ensure_list.assert_not_called()
+        self.worker.enqueue.assert_not_called()
+        self.assertFalse(self.store.read().unsettled)
+
+    def test_legacy_rejected_surplus_needs_a_fresh_scan_and_never_restarts_the_wave(self):
+        # The old scan wrote the post-collection counts, cleared the slots
+        # and credited the exact brick receipt, but rejected the extra boards.
+        cards = [Order(BOARD, 4), Order(BRICK, 1)]
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 1, WOOD: 9, STONE: 3})
+            state.order({BOARD: 4, BRICK: 1}, kiln=False, followup=cards)
+            state.requests = [r for r in state.requests if r.item != BRICK]
+            state.running[BOARD] = 3
+            state.stock = Counter({BOARD: 6, BRICK: 1})
+            state.delta = Counter({BOARD: 5, WOOD: -9, BRICK: 1, STONE: -3})
+        before = self.store.read()
+        self.scan.side_effect = [{BOARD: 3, BRICK: 1}, {BOARD: 6, BRICK: 1}]
+        self.assertEqual(self.runner.advance(should_yield=lambda: False).remaining, 1)
+        partial = self.store.read()
+        self.assertEqual(partial.stock, {BOARD: 3, BRICK: 1})
+        self.assertEqual(partial.wave_stock, {BOARD: 1, WOOD: 9, STONE: 3})
+        self.assertEqual(partial.pending[0].done, 2)
+        self.assertTrue(self.runner.advance().progressed)
+        result = self.store.read()
+        self.assertTrue(result.ready_to_deliver)
+        self.assertEqual(result.delivery_orders, cards)
+        self.assertFalse(result.pending or result.running)
+        self.assertEqual(result.stock, before.stock)
+        self.assertEqual(result.delta, before.delta)
+        self.assertEqual(self.scan.call_count, 2)
+        self.worker.enqueue.assert_not_called()
+
+    def test_previous_gain_cannot_pay_for_a_new_slotless_wave(self):
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 1, WOOD: 18})
+            state.snapshot({BOARD: 6, WOOD: 9})
+            state.order({BOARD: 9}, kiln=False, followup=[Order(BOARD, 9)])
+            state.running[BOARD] = 3
+        before = self.store.read()
+        self.worker.idle.return_value = False
+        self.scan.side_effect = [before.stock, {BOARD: 10}]
+        self.assertEqual(self.runner.advance(should_yield=lambda: False).remaining, 3)
+        self.worker.idle.assert_called_once()
+        self.assertEqual(self.store.read().wave_stock, before.stock)
+        self.assertEqual(self.store.read().pending[0].done, 0)
+        self.assertTrue(self.runner.advance().progressed)
+        result = self.store.read()
+        self.assertEqual(result.delta[BOARD], 4)
+        self.assertTrue(result.ready_to_deliver)
+        self.worker.enqueue.assert_not_called()
+
+    def test_cancelled_revisit_keeps_the_wave_without_restarting(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 9})
+            state.request(BOARD, 3)
+        self.runner.advance(threshold=0)
+        before = self.store.read()
+        self.claim.side_effect = TaskDisabledException()
+        with self.assertRaises(TaskDisabledException):
+            self.runner.refresh()
+        self.assertEqual(self.store.read(), replace(before, stale=True))
+        self.scan.assert_not_called()
+        self.assertEqual(self.started, [(BOARD, 3)])
+
+    def test_queue_task_reports_only_improvements_in_actual_backpack_progress(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 9})
+            state.request(BOARD, 3)
+        self.runner.advance(threshold=0)
+        session = self.task.queue_context = Mock()
+        self.scan.side_effect = [{}, {BOARD: 1}, {BOARD: 1}, {BOARD: 2}, {BOARD: 3}]
+        self.runner.run()
+        self.assertEqual(session.progress.call_count, 2)
+        self.assertFalse(self.store.read().unsettled)
+
+    def test_changed_ledger_during_collection_does_not_credit_a_new_batch(self):
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 1})
+            state.running[BOARD] = 1
+
+        def replace_wave():
+            with self.store.edit() as state:
+                state.running[BOARD] = 2
+            return {BOARD: 3}
+
+        self.scan.side_effect = replace_wave
+        with self.assertRaisesRegex(HomeReadError, "运行记录已变化"):
+            self.runner.refresh()
+        after = self.store.read()
+        self.assertEqual(after.running, {BOARD: 2})
+        self.assertEqual(after.stock, {BOARD: 1})
+
+    def test_mixed_wave_finishes_confirmed_work_and_keeps_unknown_start(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 3})
+            state.request(BOARD, 1)
+        self.runner.advance(threshold=0)
+        with self.store.edit() as state:
+            state.request(BRICK, 2)
+            state.uncertain[BRICK] = 2
+        self.scan.return_value = {BOARD: 1}
+        with self.assertRaisesRegex(HomeReadError, "开工结果不明"):
+            self.runner.run()
+        result = self.store.read()
+        self.assertFalse(result.running or result.slots)
+        self.assertEqual(result.uncertain, {BRICK: 2})
+        self.assertEqual([r.item for r in result.pending], [BRICK])
+        self.assertEqual(self.started, [(BOARD, 1)])
+
+    def test_unconfirmed_forge_does_not_discard_or_restart_confirmed_items(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 3})
+            state.request(BOARD, 1)
+            state.running[BOARD] = 1
+            state.equip_requests.append(EquipRequest(CLOUD_RING, 1, status=ForgeStatus.UNCONFIRMED.value))
+        self.scan.return_value = {BOARD: 1}
+        with self.assertRaisesRegex(HomeReadError, ForgeStatus.UNCONFIRMED.value):
+            self.runner.run()
+        result = self.store.read()
+        self.assertFalse(result.running or result.pending)
+        self.assertTrue(result.equip_requests[0].needs_review)
+        self.assertFalse(self.started)
 
     def test_unconfirmed_click_survives_restart_and_never_fakes_credit(self):
         with self.store.edit() as state:
@@ -592,16 +1104,86 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(self.store.read().pending)
         self.worker.enqueue.assert_called_once()
 
-    def test_ready_slot_without_positive_delta_stays_uncredited(self):
+    def test_busy_queue_without_gain_leaves_the_wave_resumable_without_a_new_start(self):
         with self.store.edit() as state:
             state.snapshot({WOOD: 9})
             state.request(BOARD, 3)
+            state.request_equipment(CLOUD_RING, 1)
+        self.worker.idle.return_value = False
         self.scan.return_value = Counter({WOOD: 9})
-        with self.assertRaises(HomeReadError):
-            self.runner.run()
+        with patch.object(self.runner, "_run_equipment") as forge:
+            self.assertFalse(self.runner.run())
+            forge.assert_not_called()
         self.assertEqual(self.store.read().running, {BOARD: 3})
         self.assertEqual(self.store.read().requests[0].done, 0)
+        self.scan.return_value = {BOARD: 4}
+        self.assertTrue(self.runner.run(include_equipment=False))
+        self.assertFalse(self.store.read().pending or self.store.read().running)
         self.worker.enqueue.assert_called_once()
+
+    def test_daily_summary_marks_unfinished_automatic_inventory_and_orders_as_failed(self):
+        executor, app = Mock(), Mock(tr=str)
+        daily = DailyTask(executor, app)
+        order = HomeOrderTask(executor, app)
+        inventory = HomeInventoryTask(executor, app)
+        executor.onetime_tasks = [daily, order, inventory]
+        keys = ["一键家园订单", "更新背包库存"]
+        daily.config = {**dict.fromkeys(keys, True), "生成汇总文件": False}
+        daily.ensure_main = Mock()
+        daily.log_info = Mock()
+        daily.screenshot = Mock()
+        order.config = dict(order.default_config)
+        inventory.config = dict(inventory.default_config)
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 68})
+            state.order({BOARD: 70}, kiln=False, followup=[Order(BOARD, 70)])
+            state.running[BOARD] = 2
+        self.scan.return_value = {BOARD: 68}
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_inventory_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+        ):
+            daily.run()
+            assert daily.daily_runner is not None
+            summary = daily.daily_runner.final_summary["per_round"][0]
+            self.assertEqual(summary["failed"], keys)
+            self.assertFalse(summary["success"])
+            self.assertEqual(self.store.read().running, {BOARD: 2})
+            self.assertEqual(inventory.completed_runs, 0)
+            self.assertFalse(inventory.crafting)
+            board.return_value.scan.assert_not_called()
+            self.worker.enqueue.assert_not_called()
+
+    def test_automatic_order_reports_failure_if_reserved_cards_are_still_short_of_materials(self):
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 68})
+            state.order({BOARD: 70}, kiln=False, followup=[Order(BOARD, 70)])
+        self.scan.return_value = {BOARD: 68}
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+        ):
+            self.assertIs(HomeOrderTask.run(self.task), False)
+            board.return_value.scan.assert_not_called()
+        self.assertEqual(self.store.read().deliver_after, 1)
+
+    def test_inventory_reports_blocked_crafting_only_when_automatic_production_is_requested(self):
+        with self.store.edit() as state:
+            state.request(BOARD, 2)
+        self.scan.return_value = {}
+        task = HomeInventoryTask(Mock(), Mock(tr=str))
+        with patch("src.tasks.onetime.home_inventory_task.TerminalRunner", return_value=self.runner):
+            task.config = {"自动开始制作": True}
+            self.assertIs(task.run(), False)
+            self.assertEqual(task.completed_runs, 0)
+            task.config = {"自动开始制作": False}
+            self.assertIs(task.run(), True)
+            self.assertEqual(task.completed_runs, 1)
+        self.assertEqual(self.store.read().pending[0].remaining, 2)
+        self.worker.enqueue.assert_not_called()
 
     def test_failed_scan_preserves_last_good_counts(self):
         with self.store.edit() as state:
@@ -613,6 +1195,7 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(self.store.read().stale)
 
     def test_order_issues_only_required_amount_and_shares_baseline(self):
+        self.task.config = {"自动开始制作并提交": False}
         board = Mock()
         board.scan.side_effect = [BoardScan([Order(BRICK, 70)], 0), BoardScan([], 1)]
         self.scan.side_effect = [Counter({BRICK: 69, STONE: 3}), Counter({BRICK: 70})]
@@ -631,6 +1214,331 @@ class RunnerTests(unittest.TestCase):
         board.scan.assert_called_once_with(ordinary=False, on_submit=ANY)
         self.assertFalse(self.store.read().stale)
         self.assertEqual(self.store.read().delivery, {BRICK: 70})
+        self.assertEqual(self.store.read().deliver_after, 0)
+
+    def test_auto_order_crafts_deficit_and_counts_only_confirmed_deliveries(self):
+        card = Order(BRICK, 70)
+        with self.store.edit() as state:
+            state.request_equipment(CLOUD_RING, 1)
+        self.scan.side_effect = [{BRICK: 69, STONE: 3}, {BRICK: 70}]
+
+        def scan(*, ordinary=False, on_submit=None, planned=None, on_delivery=None):
+            if planned is None:
+                assert on_submit is not None
+                on_submit(2)
+                return BoardScan([card, Order(BRICK, 900)], 2)
+            self.assertEqual(planned, [card])
+            self.assertEqual(self.store.read().deliver_after, 0)
+            self.assertEqual(self.store.read().stock, {BRICK: 70})
+            assert on_delivery is not None
+            on_delivery(card)
+            return BoardScan([], 1)
+
+        with (
+            patch("src.tasks.onetime.home_order_task.claim_home") as initial,
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+        ):
+            board.return_value.scan.side_effect = scan
+            HomeOrderTask.run(self.task)
+        self.assertEqual(self.started, [(BRICK, 1)])
+        initial.assert_called_once_with(self.task)
+        self.claim.assert_called_once_with(self.task)
+        self.assertEqual(self.scan.call_count, 2)
+        self.assertEqual(board.return_value.scan.call_count, 2)
+        self.task.info_set.assert_called_with("已提交订单", 3)
+        state = self.store.read()
+        self.assertFalse(state.delivery or state.pending or state.delivery_orders)
+        self.assertTrue(state.stale)
+        self.assertEqual(state.equip_requests, [EquipRequest(CLOUD_RING, 1)])
+
+    def test_auto_order_leaves_unconfirmed_reservations_disarmed(self):
+        card = Order(BRICK, 70)
+        self.scan.return_value = {BRICK: 70}
+        with (
+            patch("src.tasks.onetime.home_order_task.claim_home"),
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+        ):
+            board.return_value.scan.side_effect = [BoardScan([card], 0), BoardScan([], 0)]
+            with self.assertRaises(ReviewRequired):
+                HomeOrderTask.run(self.task)
+        self.assertFalse(self.started)
+        state = self.store.read()
+        self.assertTrue(state.stale)
+        self.assertEqual(state.deliver_after, 0)
+        self.assertEqual(state.delivery_orders, [card])
+        self.assertEqual(state.delivery, {BRICK: 70})
+
+    def test_order_delivers_a_received_end_product_while_the_intermediate_is_still_scheduled(self):
+        card = Order(CARVING, 3)
+        with self.store.edit() as state:
+            state.snapshot({CARVING: 2, WOOD: 15})
+            state.order({CARVING: 3}, kiln=False, followup=[card])
+        self.runner.advance(threshold=0)
+        self.assertEqual(self.store.read().running, {BOARD: 5})
+        self.nav.ensure_list.reset_mock()
+        self.scan.return_value = {CARVING: 3}
+
+        def deliver(*, planned, on_delivery):
+            self.assertEqual(planned, [card])
+            ledger = self.store.read()
+            self.assertFalse(ledger.running or ledger.pending or ledger.slots or ledger.next_check)
+            self.assertEqual(ledger.delta, {CARVING: 1, WOOD: -15})
+            on_delivery(card)
+            return BoardScan([], 1)
+
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+        ):
+            board.return_value.scan.side_effect = deliver
+            HomeOrderTask.run(self.task)
+        self.scan.assert_called_once()
+        self.nav.ensure_list.assert_not_called()
+        board.return_value.scan.assert_called_once()
+        self.assertEqual(self.started, [(BOARD, 3), (BOARD, 2)])
+        self.assertFalse(self.store.read().unsettled)
+
+    def test_order_resumes_multiple_buildings_and_delivers_only_reserved_cards(self):
+        cards = [Order(CARVING, 1), Order(BRICK, 1), Order(BRICK, 1)]
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 15, STONE: 6})
+            state.order({CARVING: 1, BRICK: 2}, kiln=False, followup=cards)
+            state.request_equipment(CLOUD_RING, 1)
+            state.running.update({BOARD: 5, BRICK: 2})
+            state.slots = [
+                Slot("workbench", 0, BOARD, 3, state.updated, state.updated),
+                Slot("workbench", 1, BOARD, 2, state.updated, state.updated),
+                Slot("furnace", 0, BRICK, 2, state.updated, state.updated),
+            ]
+            state.next_check = state.updated + 7200
+        self.scan.side_effect = [{BOARD: 5, BRICK: 2}, {CARVING: 1, BRICK: 2}]
+
+        def deliver(*, planned, on_delivery):
+            self.assertEqual(planned, cards)
+            self.assertEqual(self.store.read().deliver_after, 0)
+            self.assertEqual(self.scan.call_count, 2)
+            for card in planned:
+                on_delivery(card)
+            return BoardScan([], len(planned))
+
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_order_task.claim_home") as premature,
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+        ):
+            board.return_value.scan.side_effect = deliver
+            HomeOrderTask.run(self.task)
+        premature.assert_not_called()
+        board.return_value.scan.assert_called_once()
+        self.assertEqual(self.started, [(CARVING, 1)])
+        self.task.info_set.assert_called_with("已提交订单", 3)
+        state = self.store.read()
+        self.assertFalse(state.pending or state.running or state.slots or state.delivery)
+        self.assertEqual(state.equip_requests, [EquipRequest(CLOUD_RING, 1)])
+
+    def test_order_restart_collects_before_using_a_previously_valid_snapshot(self):
+        card = Order(BOARD, 70)
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 6, BOARD: 68})
+            state.order({BOARD: 70}, kiln=False, followup=[card])
+        self.scan.return_value = {WOOD: 6, BOARD: 70}
+
+        def deliver(*, planned, on_delivery):
+            self.assertEqual(planned, [card])
+            self.assertEqual(self.store.read().stock[BOARD], 70)
+            on_delivery(card)
+            return BoardScan([], 1)
+
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+        ):
+            board.return_value.scan.side_effect = deliver
+            HomeOrderTask.run(self.task)
+        self.claim.assert_called_once_with(self.task)
+        self.scan.assert_called_once()
+        self.nav.ensure_list.assert_not_called()
+        self.worker.enqueue.assert_not_called()
+        board.return_value.scan.assert_called_once()
+        self.assertFalse(self.store.read().unsettled)
+
+    def test_replacement_after_inventory_loss_makes_the_full_absolute_order_deficit(self):
+        card = Order(BOARD, 70)
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 30, BOARD: 68})
+            state.order({BOARD: 70}, kiln=False, followup=[card])
+        self.scan.side_effect = [{BOARD: 67, WOOD: 24}, {BOARD: 69, WOOD: 15}, {BOARD: 70, WOOD: 15}]
+        self.worker.idle.side_effect = [True, True, False]
+        self.assertTrue(self.runner.advance().progressed)
+        self.assertEqual(self.store.read().pending[0].remaining, 3)
+        visit = self.runner.advance(should_yield=lambda: False)
+        self.assertEqual(visit.remaining, 1)
+        self.assertFalse(self.store.read().ready_to_deliver)
+        self.assertTrue(self.runner.advance().progressed)
+        self.assertEqual(self.started, [(BOARD, 2), (BOARD, 3)])
+        self.assertTrue(self.store.read().ready_to_deliver)
+        self.assertEqual(self.store.read().delivery_orders, [card])
+
+    def test_failed_order_restart_scan_preserves_cards_without_spending_materials(self):
+        card = Order(BOARD, 70)
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 6, BOARD: 68})
+            state.order({BOARD: 70}, kiln=False, followup=[card])
+        self.scan.side_effect = HomeReadError("incomplete inventory")
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+            self.assertRaisesRegex(HomeReadError, "incomplete inventory"),
+        ):
+            HomeOrderTask.run(self.task)
+        self.worker.enqueue.assert_not_called()
+        board.return_value.scan.assert_not_called()
+        state = self.store.read()
+        self.assertTrue(state.stale)
+        self.assertFalse(state.running or state.uncertain)
+        self.assertEqual(state.delivery_orders, [card])
+        self.assertEqual(state.deliver_after, 1)
+        self.assertEqual(state.pending[0].remaining, 2)
+
+    def test_surplus_wave_followed_by_restart_keeps_all_cards_and_only_starts_missing_products(self):
+        ingot, brick, fine, rough, ornament = 353005, 351001, 313002, 313001, 1200019
+        painting, stove, sculpture = 1200007, 1200016, 1200008
+        cards = [
+            Order(painting, 35),
+            Order(stove, 21),
+            Order(fine, 73),
+            Order(ornament, 60),
+            Order(ornament, 60),
+            Order(sculpture, 38),
+            Order(rough, 280),
+            Order(sculpture, 38),
+        ]
+        targets = Counter()
+        for card in cards:
+            targets[card.item] += card.quantity
+        with self.store.edit() as state:
+            state.snapshot({brick: 17, rough: 15, ornament: 3, stove: 3})
+            state.order(targets, kiln=False, followup=cards)
+            state.running.update({ingot: 380, brick: 73, fine: 178, rough: 265, ornament: 100 + 17})
+            state.stale = True
+        stock = {ingot: 432, brick: 100, fine: 195, rough: 312, ornament: 131, stove: 3}
+        self.scan.side_effect = [stock, stock | {painting: 1}, targets]
+        self.assertTrue(self.runner.advance().progressed)
+        after = self.store.read()
+        self.assertFalse(after.running or after.stale)
+        self.assertEqual(after.stock, stock)
+        self.assertEqual(after.delivery_orders, cards)
+        self.assertEqual(after.deliver_after, 8)
+        self.assertEqual(after.schedule().production, {painting: 35, stove: 18, sculpture: 76})
+
+        def start(job, before_start):
+            before_start(job.quantity)
+            self.started.append((job.item, job.quantity))
+            return Running(job, 0, 0.0)
+
+        def deliver(*, planned, on_delivery):
+            self.assertEqual(planned, cards)
+            for card in planned:
+                on_delivery(card)
+            return BoardScan([], len(planned))
+
+        self.worker.enqueue.side_effect = start
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_order_task.claim_home") as collect,
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+        ):
+            board.return_value.scan.side_effect = deliver
+            HomeOrderTask.run(self.task)
+        collect.assert_not_called()
+        board.return_value.scan.assert_called_once()
+        self.assertCountEqual(self.started, [(painting, 34), (stove, 18), (sculpture, 76)])
+        self.task.info_set.assert_called_with("已提交订单", 8)
+        self.assertFalse(self.store.read().unsettled)
+
+    def test_shortfall_keeps_reservations_and_never_enters_the_board_or_crafting(self):
+        card = Order(BOARD, 2)
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 6})
+            state.order({BOARD: 2}, kiln=False, followup=[card])
+            state.running[BOARD] = 2
+        before = self.store.read()
+        self.scan.return_value = {BOARD: 1}
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+        ):
+            for auto in (False, True):
+                self.task.config = {"自动开始制作并提交": auto}
+                HomeOrderTask.run(self.task)
+                partial = self.store.read()
+                self.assertEqual(partial.delivery, before.delivery)
+                self.assertEqual(partial.wave_stock, before.stock)
+                self.assertEqual(partial.stock, {BOARD: 1})
+                self.assertEqual(partial.pending[0].remaining, 1)
+                self.assertFalse(partial.ready_to_deliver)
+            board.return_value.scan.assert_not_called()
+        inventory = HomeInventoryTask(Mock(), Mock(tr=str))
+        inventory.config = {"自动开始制作": False}
+        with (
+            patch("src.tasks.onetime.home_inventory_task.TerminalRunner", return_value=self.runner),
+            patch.object(self.runner, "run") as run,
+        ):
+            inventory.run()
+            run.assert_not_called()
+        self.assertEqual(inventory.completed_runs, 1)
+        self.worker.enqueue.assert_not_called()
+
+    def test_order_with_auto_off_finishes_only_existing_wave_before_reading_board(self):
+        self.task.config = {"自动开始制作并提交": False}
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 3})
+            state.request(BOARD, 1)
+        self.runner.advance(threshold=0)
+        self.scan.return_value = {BOARD: 1, STONE: 3}
+
+        def scan(**kwargs):
+            self.assertFalse(self.store.read().unsettled)
+            return BoardScan([Order(BRICK, 1)], 0)
+
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_order_task.claim_home") as premature,
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+        ):
+            board.return_value.scan.side_effect = scan
+            HomeOrderTask.run(self.task)
+        premature.assert_not_called()
+        self.assertEqual(self.started, [(BOARD, 1)])
+        self.assertEqual(self.store.read().delivery, {BRICK: 1})
+
+    def test_unknown_start_cannot_be_replaced_by_a_fresh_order_scan(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 3})
+            state.request(BOARD, 1)
+            state.uncertain[BOARD] = 1
+        before = self.store.read()
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.claim_home") as claim,
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+            self.assertRaisesRegex(ReviewRequired, "开工结果不明"),
+        ):
+            HomeOrderTask.run(self.task)
+        claim.assert_not_called()
+        board.assert_not_called()
+        self.assertEqual(self.store.read(), before)
 
     def test_empty_board_replaces_previous_production_request_before_start(self):
         self.scan.return_value = Counter({BRICK: 69, STONE: 3})
@@ -658,81 +1566,201 @@ class RunnerTests(unittest.TestCase):
         visit = self.runner.advance(threshold=0)
         self.assertGreater(visit.check_at, 0)
         self.assertEqual(len(self.store.read().slots), 1)
-        self.worker.remaining.return_value = 1
+        self.scan.side_effect = [{}, {BOARD: 1}]
         again = self.runner.advance(should_yield=lambda: False)
         self.assertGreater(again.check_at, 0)
-        self.worker.remaining.return_value = 0
-        self.scan.return_value = Counter({BOARD: 1})
-        self.runner.advance(should_yield=lambda: False)
-        self.assertFalse(self.store.read().pending)
-        self.assertFalse(self.store.read().slots)
+        self.assertEqual(again.remaining, 1)
+        self.assertTrue(self.runner.advance(should_yield=lambda: False).progressed)
+        self.assertFalse(self.store.read().unsettled)
         self.assertEqual(self.started, [(BOARD, 1)])
 
-    def test_ambiguous_delta_after_a_deferred_visit_needs_review(self):
+    def test_surplus_after_defer_pays_the_next_request_too(self):
         with self.store.edit() as state:
             state.snapshot({WOOD: 3})
             state.request(BOARD, 1)
         self.runner.advance(threshold=0)
-        self.scan.return_value = Counter({BOARD: 2})
-        with self.assertRaises(HomeReadError):
-            self.runner.advance(should_yield=lambda: False)
+        with self.store.edit() as state:
+            state.request(BOARD, 2)
+        self.scan.return_value = Counter({BOARD: 3})
+        self.assertTrue(self.runner.advance(should_yield=lambda: False).progressed)
         state = self.store.read()
-        self.assertTrue(state.running)
-        self.assertFalse(state.slots)
-        self.assertEqual(len(state.pending), 1)
+        self.assertFalse(state.unsettled or state.stale or state.next_check)
+        self.assertEqual(state.stock, {BOARD: 3})
         self.assertEqual(self.started, [(BOARD, 1)])
 
-    def test_revisit_identifies_the_second_workbench_without_reissuing(self):
+    def test_revisit_ignores_future_eta_and_all_slot_quantities_when_stock_is_sufficient(self):
         with self.store.edit() as state:
-            state.snapshot({WOOD: 3})
-            state.request(BOARD, 1)
-        self.runner.advance(threshold=0)
-        first, second = Mock(), Mock()
-        self.nav.cards.return_value = {(0, 0): first, (1, 1): second}
-        self.worker.matches_slots.side_effect = [False, True]
-        self.scan.return_value = Counter({BOARD: 1})
-        del self.runner._open
-        with patch("src.home.scheduler.Workshop", return_value=self.worker):
-            self.runner.advance()
-        self.assertEqual([c.args[1] for c in self.nav.open.call_args_list], [first, second, second])
-        self.assertFalse(self.store.read().pending)
-        self.assertEqual(self.started, [(BOARD, 1)])
+            state.snapshot({BOARD: 10})
+            state.request(BOARD, 2)
+            state.running[BOARD] = 380
+            state.slots = [Slot("workbench", 0, BOARD, 900, state.updated, state.updated)]
+            state.next_check = state.updated + 7200
+        self.scan.return_value = {BOARD: 12}
+        self.assertTrue(self.runner.advance(threshold=0, should_yield=lambda: True).progressed)
+        self.nav.ensure_list.assert_not_called()
+        self.task.sleep.assert_not_called()
+        self.worker.enqueue.assert_not_called()
+        self.claim.assert_called_once()
+        self.scan.assert_called_once()
+        self.assertFalse(self.store.read().unsettled)
 
-    def test_ambiguous_workbenches_do_not_collect_or_clear_the_receipt(self):
+    def test_parallel_outputs_are_credited_individually_before_the_next_visit(self):
+        ingot, brick = 353005, 351001
         with self.store.edit() as state:
-            state.snapshot({WOOD: 3})
-            state.request(BOARD, 1)
+            state.snapshot({brick: 17})
+            state.request(ingot, 380)
+            state.request(brick, 73)
+            state.running.update({ingot: 500, brick: 1})
+            state.slots = [
+                Slot("smeltery", 0, ingot, 500, state.updated, state.updated),
+                Slot("smeltery", 1, brick, 1, state.updated, state.updated),
+            ]
+        self.scan.side_effect = [{ingot: 320, brick: 17}, {ingot: 380, brick: 35}, {ingot: 380, brick: 90}]
+        self.assertEqual(self.runner.advance(should_yield=lambda: False).remaining, 133)
+        self.assertEqual([req.done for req in self.store.read().pending], [320, 0])
+        self.assertEqual(self.runner.advance(should_yield=lambda: False).remaining, 55)
+        state = self.store.read()
+        self.assertEqual(state.running, {brick: 55})
+        self.assertEqual([(r.item, r.done) for r in state.pending], [(brick, 18)])
+        self.assertTrue(self.runner.advance().progressed)
+        self.worker.enqueue.assert_not_called()
+        self.nav.ensure_list.assert_not_called()
+        self.assertEqual(self.scan.call_count, 3)
+        self.assertEqual(self.store.read().delta, {ingot: 380, brick: 73})
+        self.assertFalse(self.store.read().unsettled)
+
+    def test_interrupted_collection_restarts_at_the_backpack_before_submitting_reserved_orders(self):
+        card = Order(BRICK, 2)
+        with self.store.edit() as state:
+            state.snapshot({STONE: 6})
+            state.order({BRICK: 2}, kiln=False, followup=[card])
         self.runner.advance(threshold=0)
-        before = self.store.read()
+        self.scan.side_effect = [InputFocusError(), {BRICK: 1}, {BRICK: 2}]
+        with self.assertRaises(InputFocusError):
+            self.runner.refresh()
+        interrupted = self.store.read()
+        self.assertTrue(interrupted.stale and interrupted.slots)
+        self.assertEqual(interrupted.running, {BRICK: 2})
+        self.nav.ensure_list.reset_mock()
+
+        def deliver(*, planned, on_delivery):
+            self.assertEqual(self.scan.call_count, 3)
+            self.assertEqual(planned, [card])
+            on_delivery(card)
+            return BoardScan([], 1)
+
+        with (
+            patch("src.tasks.onetime.home_order_task.terminal_store", self.store),
+            patch("src.tasks.onetime.home_order_task.TerminalRunner", return_value=self.runner),
+            patch("src.tasks.onetime.home_order_task.OrderBoard") as board,
+        ):
+            board.return_value.scan.side_effect = deliver
+            HomeOrderTask.run(self.task)
+        self.nav.ensure_list.assert_not_called()
+        board.return_value.scan.assert_called_once()
+        self.assertEqual(self.started, [(BRICK, 2)])
+        self.assertFalse(self.store.read().unsettled)
+
+    def test_alternative_building_cannot_clear_a_missing_workbench_after_a_partial_refresh(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 12})
+            state.request(BOARD, 2)
+        visible = HomeBuilding.WORKBENCH
+        self.nav.cards.side_effect = lambda b, frame: {(0, 0): Mock()} if b == visible else {}
+        self.runner.advance(threshold=0)
+        self.assertEqual(self.store.read().slots[0].building, "workbench")
+        self.scan.return_value = {WOOD: 6, BOARD: 1}
+        self.assertFalse(self.runner.refresh().slots)
+
+        visible = HomeBuilding.WORKSHOP
+        for _ in range(2):
+            visit = self.runner.advance(should_yield=lambda: False)
+            self.assertEqual(visit.remaining, 1)
+            self.assertEqual(self.store.read().running, {BOARD: 1})
+        self.assertEqual(self.started, [(BOARD, 2)])
+
+        visible = HomeBuilding.WORKBENCH
+        self.scan.side_effect = [{WOOD: 6, BOARD: 1}, {WOOD: 3, BOARD: 2}]
+        self.assertTrue(self.runner.run())
+        self.assertEqual(self.started, [(BOARD, 2), (BOARD, 1)])
+        self.assertFalse(self.store.read().unsettled)
+
+    def test_fewer_matching_buildings_block_replacement_but_not_receipt(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 12})
+            state.request(BOARD, 2)
+        self.nav.cards.return_value = {(0, 0): Mock(), (1, 0): Mock()}
+        self.runner.advance(threshold=0)
+        self.nav.cards.return_value = {(1, 0): Mock()}
+        self.scan.side_effect = [{WOOD: 6}, {WOOD: 6, BOARD: 2}]
+        self.assertEqual(self.runner.advance(should_yield=lambda: False).remaining, 2)
+        self.assertTrue(self.runner.advance().progressed)
+        self.assertEqual(self.started, [(BOARD, 2)])
+        self.assertFalse(self.store.read().unsettled)
+        self.assertFalse(self.store.read().running_buildings)
+
+    def test_legacy_wave_without_building_records_needs_all_possible_types_for_replacement(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 12})
+            state.request(BOARD, 2)
+            state.running[BOARD] = 2
+        self.scan.return_value = {WOOD: 6}
+        self.nav.cards.side_effect = lambda b, frame: {(0, 0): Mock()} if b == HomeBuilding.WORKSHOP else {}
+        self.assertEqual(self.runner.advance(should_yield=lambda: False).remaining, 2)
+        self.nav.cards.side_effect = None
+        self.assertTrue(self.runner.advance().progressed)
+        self.assertFalse(self.store.read().running)
+        self.assertEqual(self.worker.idle.call_count, 2)
+
+    def test_all_building_types_used_for_the_same_product_must_be_accounted_for(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 24})
+            state.request(BOARD, 4)
+        self.runner.advance(threshold=0)
+        self.assertEqual({s.building for s in self.store.read().slots}, {"workbench", "workshop"})
+        self.scan.return_value = {WOOD: 12}
+        for visible in (HomeBuilding.WORKBENCH, HomeBuilding.WORKSHOP):
+            self.nav.cards.side_effect = lambda b, frame: {(0, 0): Mock()} if b == visible else {}
+            self.assertEqual(self.runner.advance(should_yield=lambda: False).remaining, 4)
+        self.assertEqual(self.started, [(BOARD, 3), (BOARD, 1)])
+
+    def test_busy_or_ambiguous_workbenches_block_replacement_but_not_receipt(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 12})
+            state.request(BOARD, 2)
+        self.runner.advance(threshold=0)
         self.nav.cards.return_value = {(0, 0): Mock(), (1, 1): Mock()}
-        for match in (True, False):
-            self.worker.matches_slots.return_value = match
-            with self.subTest(match=match), self.assertRaises(HomeReadError):
-                self.runner.advance()
-            self.assertEqual(self.store.read(), before)
-        self.claim.assert_not_called()
-        self.scan.assert_not_called()
-        self.assertEqual(self.started, [(BOARD, 1)])
+        self.worker.idle.side_effect = [True, False]
+        self.scan.side_effect = [{BOARD: 1, WOOD: 6}, {BOARD: 2, WOOD: 6}]
+        visit = self.runner.advance(should_yield=lambda: False)
+        self.assertEqual(visit.remaining, 1)
+        self.assertEqual(self.store.read().pending[0].done, 1)
+        self.assertTrue(self.runner.advance().progressed)
+        self.assertEqual(self.worker.idle.call_count, 2)
+        self.assertEqual(self.started, [(BOARD, 2)])
+        self.assertFalse(self.store.read().unsettled)
 
-    def test_slot_match_requires_same_product_and_quantity_in_every_slot(self):
-        panel = Mock()
-        worker = Workshop(panel)
-        rows = [Running(Batch(BOARD, 2, ()), 0, 0), Running(Batch(CARVING, 1, ()), 1, 0)]
-        frame = object()
-        panel.read_queue.return_value = frame, 3
-        self.assertFalse(worker.matches_slots(rows))
-        panel.slot_quantity.assert_not_called()
-        panel.read_queue.return_value = frame, 2
-        panel.slot_quantity.return_value = None
-        with self.assertRaises(HomeReadError):
-            worker.matches_slots(rows)
-        with patch("src.home.workshop.detail_area"), patch("src.home.workshop.item_score") as score:
-            panel.slot_quantity.side_effect = [2, 3, 2, 1, 2, 1]
-            score.side_effect = [0.91, 0.91, 0.15, 0.91, 0.91]
-            self.assertFalse(worker.matches_slots(rows))
-            self.assertFalse(worker.matches_slots(rows))
-            self.assertTrue(worker.matches_slots(rows))
-            self.assertEqual(score.call_args.args[1], BACKPACK_ITEMS[CARVING].icon)
+    def test_idle_queues_allow_replacement_with_zero_and_negative_gains(self):
+        with self.store.edit() as state:
+            state.snapshot({BOARD: 2, BRICK: 1, WOOD: 12, STONE: 6})
+            state.request(BOARD, 2)
+            state.request(BRICK, 1)
+        self.runner.advance(threshold=0)
+        self.scan.side_effect = [{BOARD: 2, WOOD: 6, STONE: 3}, {BOARD: 4, BRICK: 2}]
+        self.assertTrue(self.runner.run())
+        self.assertCountEqual(self.started[2:], [(BOARD, 2), (BRICK, 1)])
+        self.assertFalse(self.store.read().unsettled)
+
+    def test_idle_workbench_only_replans_the_current_shortfall(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 12, BOARD: 2})
+            state.request(BOARD, 3)
+            state.running[BOARD] = 100
+        self.worker.idle.return_value = True
+        self.scan.side_effect = [{BOARD: 4, WOOD: 6}, {BOARD: 5, WOOD: 3}]
+        self.assertTrue(self.runner.run())
+        self.assertEqual(self.started, [(BOARD, 1)])
+        self.assertFalse(self.store.read().unsettled)
 
     def test_queue_order_waits_only_for_an_actual_outstanding_request(self):
         with self.store.edit() as state:
@@ -789,14 +1817,12 @@ class RunnerTests(unittest.TestCase):
             additional: int | None = None,
             baseline: int | None = None,
             done: int = 0,
-            previous_count: int | None = None,
             on_progress: object = None,
         ) -> ForgeRunResult:
             assert callable(on_progress)
             cand = target_equip.candidates[0]
             if target_equip.item.item_id == CLOUD_RING:
                 self.assertEqual((additional, baseline, done), (2, 15, 0))
-                self.assertEqual(previous_count, 15)
                 res = ForgeRunResult(
                     equipment=target_equip,
                     target=17,
@@ -958,9 +1984,52 @@ class TerminalGuiTests(unittest.TestCase):
         self.executor.submit.assert_not_called()
         self.tab.stop.click()
         self.assertFalse(controller.is_task_pending(task))
+        self.assertIsNone(task.requested_store)
         self.tab._tick()
         self.assertTrue(self.tab.refresh.isVisible())
         self.assertFalse(self.tab.stop.isVisible())
+
+    def test_terminal_refresh_overrides_the_switch_for_one_launch_only(self):
+        task, controller = self.inventory_task()
+        original = task.config = {"自动开始制作": True}
+        self.tab.refresh.click()
+        self.queue_pending_task(controller)
+        seen = []
+
+        def refresh():
+            seen.append(task.config["自动开始制作"])
+            return TerminalState()
+
+        with patch("src.tasks.onetime.home_inventory_task.TerminalRunner") as make_runner:
+            runner = make_runner.return_value
+            runner.refresh.side_effect = refresh
+            task.run()
+            make_runner.assert_called_once_with(task, self.store)
+            runner.run.assert_not_called()
+            self.assertIs(task.config, original)
+            task.run()
+            runner.run.assert_called_once_with()
+        self.assertEqual(seen, [False, True])
+        self.assertEqual(original, {"自动开始制作": True})
+        task.disable()
+
+    def test_daily_does_not_consume_a_pending_terminal_refresh(self):
+        task, controller = self.inventory_task()
+        daily = DailyTask(self.executor, SimpleNamespace(tr=str))
+        self.tab.refresh.click()
+        self.assertTrue(controller.is_task_pending(task))
+        with patch("src.tasks.onetime.home_inventory_task.TerminalRunner") as make_runner:
+            make_runner.return_value.refresh.return_value = TerminalState()
+            daily.home_inventory.run()
+            make_runner.return_value.run.assert_called_once_with()
+            self.assertEqual(task.completed_runs, 0)
+            self.assertIs(task.requested_store, self.store)
+            self.queue_pending_task(controller)
+            task.run()
+            self.assertEqual(task.completed_runs, 1)
+            self.assertEqual(make_runner.return_value.refresh.call_count, 2)
+            self.assertEqual(make_runner.return_value.run.call_count, 1)
+        task.disable()
 
     def test_task_page_update_is_visible_and_stoppable_in_terminal(self):
         task, controller = self.inventory_task()
@@ -978,6 +2047,36 @@ class TerminalGuiTests(unittest.TestCase):
         task.running = False
         self.tab._tick()
         self.assertTrue(self.tab.refresh.isVisible())
+
+    def test_automatic_inventory_crafting_protects_equipment_edits_until_stopped(self):
+        task, controller = self.inventory_task()
+        with self.store.edit() as state:
+            state.request_equipment(CLOUD_RING, 1)
+        controller.start(task)
+        self.queue_pending_task(controller)
+        task.running = True
+
+        def forge():
+            self.tab._tick()
+            self.assertEqual(self.tab.message.text(), "正在盘点并锻造目标装备…")
+            with patch.object(Dialog, "exec") as show:
+                self.tab._equip_dialog(CLOUD_RING)
+            show.assert_not_called()
+            raise HomeReadError("stopped")
+
+        with (
+            patch("src.home.scheduler.claim_home"),
+            patch("src.home.scheduler.HomeInventory.scan", return_value={}),
+            patch.object(TerminalRunner, "_run_equipment", side_effect=forge),
+            self.assertRaisesRegex(HomeReadError, "stopped"),
+        ):
+            task.run()
+        self.assertFalse(task.crafting)
+        self.assertEqual(task.completed_runs, 0)
+        task.running = False
+        task.disable()
+        self.tab._tick()
+        self.assertFalse(self.tab._equipment_busy())
 
     def test_continue_uses_existing_stock_without_forcing_a_scan(self):
         _, controller = self.inventory_task()
@@ -1090,6 +2189,22 @@ class TerminalGuiTests(unittest.TestCase):
         self.assertEqual(self.tab.details.rowCount(), 0)
         self.assertFalse(self.tab.continue_button.isEnabled())
 
+    def test_confirmed_batch_can_continue_without_a_slot_or_an_inventory_prompt(self):
+        self.tab.tabs.set_current("details")
+        with self.store.edit() as state:
+            state.running[BOARD] = 2
+        self.tab._tick()
+        self.assertTrue(self.tab.continue_button.isEnabled())
+        self.assertEqual(self.tab.continue_button.text(), "继续生产")
+        self.assertIn("净增量", self.tab.caption.text())
+        with self.store.edit() as state:
+            state.running.clear()
+            state.request(BOARD, 2)
+            state.uncertain[BOARD] = 2
+        self.tab._tick()
+        self.assertFalse(self.tab.continue_button.isEnabled())
+        self.assertIn("开工结果不明", self.tab.caption.text())
+
     def test_partial_delivery_shows_the_remaining_reservation_even_without_crafting_requests(self):
         card = Order(BOARD, 3)
         with self.store.edit() as state:
@@ -1173,6 +2288,7 @@ class TerminalGuiTests(unittest.TestCase):
 
     def test_failed_update_does_not_reopen_the_plan(self):
         task, controller = self.inventory_task()
+        original = task.config = {"自动开始制作": True}
         with self.store.edit() as state:
             state.stale = True
         self.tab._tick()
@@ -1184,6 +2300,9 @@ class TerminalGuiTests(unittest.TestCase):
             self.assertRaises(HomeReadError),
         ):
             task.run()
+        self.assertIsNone(task.requested_store)
+        self.assertIs(task.config, original)
+        self.assertTrue(task.config["自动开始制作"])
         task.disable()
         task.info_set("Error", "no inventory")
         with patch.object(self.tab, "_plan_dialog") as review:
@@ -1851,7 +2970,7 @@ class ForgeCascadeAndLocaleTests(unittest.TestCase):
                 "{status}，已保留装备请求。",
                 "部分装备未能完成，已保留请求。",
                 "部分请求原料不足或未解锁，已保留请求。",
-                "道具按背包净增量确认；装备在开工盘点的起始件数基础上按新增入包件数核销。",
+                "背包相对开工前的净增量达到请求数量时，制作即完成。",
                 "装备在开工盘点的起始件数基础上按新增入包件数核销。双击装备行可修改数量或删除。",
                 "还没有制作请求。请在道具或装备页选择目标。",
                 "锻造铺",
