@@ -435,7 +435,9 @@ class BaseGameTask(AccountOverrideMixin, RuntimeMixin, UIMixin, MapMixin, Framew
         """
         处理登录界面的各种弹窗（月卡、签到、奖励等）。
         """
-        if not self._logged_in and self._has_login_out_button(frame):
+        if not self._logged_in and (
+            self._has_login_out_button(frame) or self._ui_page_appear_in_frame(page_login, frame)
+        ):
             self.click(0.5, 0.5)
             return True
         return False
