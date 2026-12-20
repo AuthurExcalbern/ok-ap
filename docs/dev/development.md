@@ -1092,7 +1092,8 @@ META = {
 控制同一模板两次触发之间的最短秒数。
 
 在仓库根目录用项目环境运行下面示例，将 `cue.wav` 换成裁好的音效，将 `my_plan` 换成战斗方案目录名。
-导出的 `.npz` 保存在方案的 `audio/` 子目录，可通过 `AudioTemplate.from_fingerprint()` 加载。
+导出的 `.npz` 保存在方案的 `audio/` 子目录，可通过
+`AudioTemplate.from_fingerprint()` 加载。
 
 ```python
 from pathlib import Path
