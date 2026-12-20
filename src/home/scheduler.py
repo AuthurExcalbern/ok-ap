@@ -217,9 +217,12 @@ class TerminalRunner:
                 return active
             job, buildings = min(choices, key=lambda pair: (len(pair[1]), -pair[0].seconds))
             building = min(buildings, key=lambda b: (len(active.get(b, ())), sum(b in bs for _, bs in choices), b))
+            quantity = min(MAX_QUANTITY, job.available(available))
+            if (limit := job.recipe.batch_limit) is not None:
+                quantity = min(quantity, limit)
             worker = self._open(building)
             running = worker.enqueue(
-                replace(job, quantity=min(MAX_QUANTITY, job.available(available))),
+                replace(job, quantity=quantity),
                 before_start=lambda n, item=job.item: self._reserve_start(item, n),
             )
             if running is None:

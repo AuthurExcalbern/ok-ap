@@ -59,7 +59,7 @@ from src.gui.home_terminal_tab import HomeTerminalTab
 from src.home.forge import ForgeRunner, ForgeRunResult, ForgeStatus
 from src.home.orders.board import BoardScan
 from src.home.planner import Batch, Order, plan_items
-from src.home.production import BatchUnconfirmed
+from src.home.production import QUEUE_CAPACITY, BatchUnconfirmed
 from src.home.reading import HomeReadError
 from src.home.scheduler import TerminalRunner
 from src.home.terminal import (
@@ -806,6 +806,55 @@ class RunnerTests(unittest.TestCase):
         before_start(job.quantity)
         self.started.append((job.item, job.quantity))
         return Running(job, 0, 0.0)
+
+    def test_large_scarf_request_fills_workshop_slots_and_resumes_after_collection(self):
+        fleece, scarf = 302012, 1200030
+        with self.store.edit() as state:
+            state.snapshot({fleece: 5000})
+            state.request(scarf, 1000)
+
+        def enqueue(job, before_start):
+            slot = len(self.store.read().slots)
+            if slot == QUEUE_CAPACITY:
+                return None
+            before_start(job.quantity)
+            self.started.append((job.item, job.quantity))
+            return Running(job, slot, 0.0)
+
+        self.nav.cards.side_effect = lambda building, _: {(1, 0): Mock()} if building == HomeBuilding.WORKSHOP else {}
+        self.worker.enqueue.side_effect = enqueue
+        self.runner.advance(threshold=0)
+        state = self.store.read()
+        self.assertEqual([slot.quantity for slot in state.slots], [100] * 4)
+        self.assertEqual(state.running, {scarf: 400})
+        self.assertFalse(state.uncertain)
+        self.assertEqual(state.pending[0].remaining, 1000)
+
+        self.scan.side_effect = [{fleece: 3000, scarf: 400}, {fleece: 1000, scarf: 800}, {scarf: 1000}]
+        self.assertTrue(self.runner.run())
+        self.assertEqual(self.started, [(scarf, 100)] * 10)
+        self.assertEqual(self.scan.call_count, 3)
+        self.assertFalse(self.store.read().unsettled)
+
+    def test_dispatch_requeues_the_remainder_using_the_actual_batch_size(self):
+        with self.store.edit() as state:
+            state.snapshot({WOOD: 21})
+            state.request(BOARD, 7)
+        # The recipe permits five per slot, but the game only accepts three.
+        with patch.dict(TERMINAL_RECIPES, {BOARD: replace(ITEM_RECIPES[BOARD], batch_limit=5)}):
+            self.runner.advance(threshold=0)
+        self.assertEqual([c.args[0].quantity for c in self.worker.enqueue.call_args_list], [5, 4, 1])
+        self.assertEqual(self.started, [(BOARD, 3), (BOARD, 3), (BOARD, 1)])
+        self.assertEqual(self.store.read().running, {BOARD: 7})
+
+    def test_missing_recipe_limit_still_respects_available_materials(self):
+        job = Batch(BOARD, 5, ((WOOD, 3),))
+        available = Counter({WOOD: 7})
+        self.runner.locations[HomeBuilding.WORKSHOP] = [(0, Mock())]
+        with patch.dict(TERMINAL_RECIPES, {BOARD: replace(job.recipe, batch_limit=None)}):
+            self.runner._dispatch([job], available, {HomeBuilding.WORKSHOP: 1})
+        self.assertEqual(self.started, [(BOARD, 2)])
+        self.assertEqual(available, {WOOD: 1})
 
     def test_dependent_waves_merge_parallel_outputs_and_capped_batches(self):
         with self.store.edit() as state:
