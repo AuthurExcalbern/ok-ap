@@ -92,6 +92,7 @@ class PatrolScheduler:
         self._speed_sample = None
         self._last_publish = -math.inf
         self._started = None
+        self._started_at = None
 
     def _current_subroute(self):
         return self.plan.subroutes[self.subroute if self.subroute is not None else 0]
@@ -142,6 +143,7 @@ class PatrolScheduler:
             self.remaining_seconds() if state == "running" else None,
             error=error,
             subroute=self.subroute,
+            started=self._started_at,
         )
         self._last_publish = self.task.active_time()
 
@@ -156,6 +158,7 @@ class PatrolScheduler:
         catalog = map_catalog()
         self._map_requests = tuple(request_map(catalog[area_id]) for area_id in self.plan.areas)
         started = datetime.now().astimezone()
+        self._started_at = started
         self._started = self.task.active_time()
         self._publish("starting")
         try:
@@ -174,12 +177,17 @@ class PatrolScheduler:
                 self._publish("completed")
         finally:
             result = self.task.progress
+            finished = datetime.now().astimezone()
             try:
-                folder = save_report(result, started, self._seconds(), self.track, tracks=self.tracks)
-                self.task.progress = replace(result, report=folder)
+                folder = save_report(
+                    result, started, self._seconds(), self.track, tracks=self.tracks, finished=finished
+                )
+                self.task.progress = replace(result, report=folder, started=started, finished=finished)
                 self.task.info_set(self.task.tr("巡游报告"), str(folder))
             except Exception as exc:
-                self.task.progress = replace(result, state="failed", error=f"{result.error} {exc}".strip())
+                self.task.progress = replace(
+                    result, state="failed", error=f"{result.error} {exc}".strip(), started=started, finished=finished
+                )
                 if result.state == "completed":
                     raise
                 self.task.logger.exception("Cannot save patrol report")

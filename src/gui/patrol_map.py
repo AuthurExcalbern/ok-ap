@@ -8,18 +8,7 @@ from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QApplication, QSizePolicy, QWidget
 
 from src.data.map_images import request_map
-from src.patrol.progress import (
-    CURRENT,
-    DONE,
-    INK,
-    PENDING,
-    PLAYER,
-    SHINY,
-    SIGHTING,
-    discovery_markers,
-    player_position,
-    terrain,
-)
+from src.patrol.progress import CURRENT, DONE, INK, PENDING, PLAYER, SHINY, SIGHTING, discovery_markers, terrain
 from src.patrol.store import departures
 
 
@@ -119,7 +108,7 @@ class PatrolMap(QWidget):
                 for _, _, sub in area_subs:
                     points.extend(sub.path)
                 points.extend(d.xz for d in self.progress.discoveries if d.area_id in (None, self.area.id))
-                position = player_position(self.plan, self.progress, self.area.id)
+                position = self.progress.position_on(self.area.id)
                 if position is not None:
                     points.append(position)
             else:
@@ -290,7 +279,7 @@ class PatrolMap(QWidget):
                 painter.drawPolygon(star)
                 for slot, number in enumerate(numbers):
                     dot(pos + QPointF(16 + 22 * slot, -14), color, 10, str(number))
-            position = player_position(self.plan, progress, self.area.id)
+            position = progress.position_on(self.area.id)
             if position is not None:
                 # A field-only sighting starts exactly under the player. Keep the
                 # blue centre visible inside the star until the player moves away.

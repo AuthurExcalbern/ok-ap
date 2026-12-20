@@ -4,9 +4,11 @@ import unittest
 from concurrent.futures import Future
 from contextlib import chdir, nullcontext
 from dataclasses import replace
+from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -27,7 +29,16 @@ from src.gui.patrol_tab import PatrolTab
 from src.image.kibo_hunt import ShinyBadge, hunt_view, restore_shiny_badges, special_kibo_badges
 from src.image.route_navigation import MinimapLocator
 from src.patrol import PatrolPoint, PatrolScheduler, PatrolStore, PatrolSubroute
-from src.patrol.progress import Discoveries, Progress, discovery_markers, marker_position
+from src.patrol.progress import (
+    Discoveries,
+    Discovery,
+    Progress,
+    discovery_markers,
+    latest_report,
+    load_report,
+    marker_position,
+    save_report,
+)
 from src.patrol.store import departures
 from src.route.navigation import RouteInputReleaseError, RouteNavigationError, RouteNavigationMixin, RoutePathBlocked
 from src.super_queue.model import PRODUCTION, Member, Plan
@@ -442,6 +453,10 @@ class PatrolTest(unittest.TestCase):
         result = task.progress
         self.assertEqual(result.state, "completed")
         doc = json.loads((result.report / "report.json").read_bytes())
+        self.assertIsNotNone(result.started)
+        self.assertIsNotNone(result.finished)
+        self.assertEqual(result.started.isoformat(), doc["started"])
+        self.assertEqual(result.finished.isoformat(), doc["finished"])
         self.assertEqual(doc["completed_segments"], [1, 2])
         self.assertEqual(len(doc["discoveries"]), 1)
         with Image.open(result.report / doc["map"]) as image:
@@ -966,6 +981,246 @@ class PatrolTest(unittest.TestCase):
         self.assertIn("、", details["manifest"]["route"]["area_name"])
         with Image.open(BytesIO(details["cover"])) as cover:
             self.assertEqual(cover.size, (960, 540))
+
+    def _write_report(self, plan, name, **fields):
+        folder = Path("user_data/reports/patrol") / name
+        folder.mkdir(parents=True)
+        doc = {"patrol": plan.document(), "status": "completed", **fields}
+        (folder / "report.json").write_bytes(json.dumps(doc).encode())
+        return folder
+
+    def test_latest_report_uses_full_start_time_and_rechecks_changed_files(self):
+        started = "2026-12-20T12:00:00"
+        self._write_report(self.plan, "20261220-120000-ffffffff", started=started + ".100+08:00")
+        latest = self._write_report(self.plan, "20261220-120000-00000000", started=started + ".900+08:00")
+        self.assertEqual(latest_report(self.plan).report, latest)
+        # A different UTC offset can put the older flight in a later local-time folder.
+        self._write_report(self.plan, "20261220-130000-east", started="2026-12-20T13:00:00+10:00")
+        self.assertEqual(latest_report(self.plan).report, latest)
+        legacy = self._write_report(self.plan, "20261221-120000-legacy")
+        self.assertEqual(latest_report(self.plan).report, legacy)
+        (legacy / "report.json").write_bytes(b"{")
+        self.assertEqual(latest_report(self.plan).report, latest)
+
+    def test_latest_report_skips_overflowing_coordinates_and_discoveries(self):
+        latest = self._write_report(self.plan, "20261220-120000-valid")
+        bad = self._write_report(self.plan, "20261220-120001-a", position=[10**400, 0])
+        with self.assertRaises(ValueError):
+            load_report(bad)
+        self._write_report(
+            self.plan,
+            "20261220-120002-b",
+            discoveries=[{"xz": [1, 2], "source": "minimap", "segment": 1, "seconds": 10**400}],
+        )
+        self.assertEqual(latest_report(self.plan).report, latest)
+
+    def _show_patrol(self, plan):
+        app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+        tab = PatrolTab(self.store)
+        self.addCleanup(tab.close)
+        task = SimpleNamespace(enabled=False, running=False, progress=None)
+        tab.executor = Mock(current_task=None, current_job=None, exclusive_owner=None, onetime_tasks=[])
+        tab.executor.get_task_by_class.return_value = task
+        tab.resize(980, 720)
+        tab.show()
+        tab.plans.setCurrentIndex(tab.plans.findData(plan.directory.name))
+        app.processEvents()
+        return tab
+
+    def _finish_report_load(self, tab):
+        if tab._report_future is not None:
+            tab._report_future.result(timeout=5)
+        tab._sync()
+
+    def test_patrol_tab_restores_the_latest_matching_report_after_restart(self):
+        started = datetime.now().astimezone()
+        point = self.plan.points[0]
+        save_report(
+            Progress(self.plan, "completed", None, frozenset({0, 1}), point.xz, (), None),
+            started,
+            12.0,
+            [self.plan.origin, point.xz],
+        )
+        discovery = Discovery(point.xz, "minimap", 1, 4.5, self.plan.area_id, 1, 30.0)
+        latest = save_report(
+            Progress(self.plan, "stopped", 1, frozenset({0}), self.plan.origin, (discovery,), None, subroute=0),
+            started + timedelta(seconds=1),
+            20.0,
+            [self.plan.origin],
+        )
+        other = self.store.create("Other", 100000, 1000003)
+        ox, oz = other.origin
+        other = self.store.update(other, points=(PatrolPoint(ox + 10, oz),))
+        save_report(
+            Progress(other, "completed", None, frozenset({0}), None, (), None),
+            started + timedelta(seconds=2),
+            3.0,
+            [],
+        )
+        loaded = load_report(latest)
+        self.assertEqual(loaded.state, "stopped")
+        self.assertEqual(loaded.segment, 1)
+        self.assertEqual(loaded.completed, {0})
+        self.assertEqual(loaded.discoveries, (discovery,))
+        self.assertEqual(loaded.subroute, 0)
+        self.assertEqual(loaded.report, latest)
+        self.assertEqual(loaded.started, started + timedelta(seconds=1))
+        self.assertIsNotNone(loaded.finished)
+
+        # Reports written before the subroute field was added still reconstruct from the segment.
+        doc = json.loads((latest / "report.json").read_bytes())
+        doc.pop("subroute")
+        (latest / "report.json").write_bytes(json.dumps(doc).encode())
+        self.assertEqual(load_report(latest).subroute, 0)
+
+        tab = self._show_patrol(self.plan)
+        self._finish_report_load(tab)
+        self.assertEqual(tab.canvas.progress, tab.report)
+        assert tab.canvas.progress is not None
+        self.assertEqual(tab.canvas.progress.report, latest.absolute())
+        self.assertEqual(tab.canvas.progress.completed, {0})
+        self.assertIn("已停止", tab.status.text())
+        self.assertIn("1/2", tab.status.text())
+        self.assertIn(f"开始 {(started + timedelta(seconds=1)).strftime('%Y-%m-%d %H:%M:%S')}", tab.status.text())
+        self.assertIn(f"结束 {loaded.finished.strftime('%Y-%m-%d %H:%M:%S')}", tab.status.text())
+        self.assertIn("巡游报告", tab.hint.text())
+        self.assertFalse(tab.canvas.grab().isNull())
+
+    def test_restored_report_fits_discoveries_and_preserves_selection_during_delete(self):
+        first = self.store.create("Alpha", 100000, 1000003)
+        x, z = first.origin
+        first = self.store.update(first, points=(PatrolPoint(x + 12, z),))
+        second = self.store.create("Beta", 100000, 1000003)
+        second = self.store.update(second, points=(PatrolPoint(x + 10, z),))
+        plan = self.store.merge("Combined", [first.directory.name, second.directory.name])
+        marker = first.area.projection.pixel_to_world(100, 100)
+        self._write_report(
+            plan,
+            "20261220-120000-report",
+            subroute=2,
+            completed_segments=[1, 2],
+            discoveries=[{"xz": marker, "source": "minimap", "segment": 1, "seconds": 1.5}],
+        )
+        tab = self._show_patrol(plan)
+        self._finish_report_load(tab)
+        self.assertEqual(tab.subroute_index, 1)
+        self.assertTrue(tab.canvas.rect().contains(tab.canvas.to_screen(marker).toPoint()))
+        tab.subroutes.setCurrentIndex(0)
+        tab.hide()
+        tab.show()
+        self._finish_report_load(tab)
+        self.assertEqual(tab.subroute_index, 0)
+        self.assertTrue(tab.canvas.rect().contains(tab.canvas.to_screen(marker).toPoint()))
+        tab.canvas.zoom_by(1.5)
+        zoom = tab.canvas.zoom
+        seen = []
+
+        def confirm():
+            dialog = next(d for d in tab.findChildren(Dialog) if d.isVisible())
+            tab.timer.timeout.emit()
+            seen.append((dialog.message_label.text(), tab.subroute_index, tab.canvas.zoom))
+            # Even a selection change inside the nested event loop must not retarget the deletion.
+            tab.subroutes.setCurrentIndex(1)
+            dialog.ok_button.click()
+
+        QTimer.singleShot(0, confirm)
+        tab.remove_subroute.click()
+        self.assertIn("Alpha", seen[0][0])
+        self.assertEqual(seen[0][1:], (0, zoom))
+        self.assertEqual([s.name for s in self.store.load(plan.directory.name).subroutes], ["Beta"])
+        tab._sync()
+        self.assertIsNone(tab.canvas.progress)
+
+    def test_late_report_respects_manual_map_selection_but_live_progress_still_follows(self):
+        other = self.store.create("Other", 100000, 1000003)
+        x, z = other.origin
+        other = self.store.update(other, points=(PatrolPoint(x + 15, z + 5),))
+        plan = self.store.merge("Multi", [self.plan.directory.name, other.directory.name])
+        tab = self._show_patrol(plan)
+        pending = Future()
+        with patch("src.gui.patrol_tab._REPORT_POOL.submit", return_value=pending):
+            tab._select()
+        self._select_map(tab, other.area_id)
+        folder = self._write_report(plan, "20261220-120000-legacy", completed_segments=[1, 2], position=plan.origin)
+        report = replace(load_report(folder), plan=plan)
+        self.assertEqual(report.subroute, 0)
+        pending.set_result(report)
+        tab._sync()
+        self.assertEqual(tab.subroute_index, 1)
+        self.assertEqual(tab.canvas.area.id, other.area_id)
+        self.assertIsNone(tab.canvas.progress.position_on(other.area_id))
+        with patch.object(tab.canvas, "to_screen", wraps=tab.canvas.to_screen) as project:
+            tab.canvas.grab()
+            self.assertNotIn(call(plan.origin), project.call_args_list)
+        # The queue can still be busy after the patrol has ended.
+        tab.task.running = True
+        tab.task.progress = report
+        tab._sync()
+        self.assertEqual(tab.subroute_index, 1)
+        tab.task.progress = replace(report, state="running", report=None)
+        tab._sync()
+        self.assertEqual(tab.subroute_index, 0)
+        self.assertEqual(tab.canvas.progress.position_on(plan.area_id), plan.origin)
+        tab.task.running = False
+        tab.task.progress = report
+        tab._sync()
+        tab.subroutes.setCurrentIndex(1)
+        tab._sync()
+        self.assertEqual(tab.subroute_index, 1)
+
+    def test_cancel_before_first_update_keeps_the_last_successfully_saved_report(self):
+        self._write_report(self.plan, "20261220-120000-first", status="stopped")
+        tab = self._show_patrol(self.plan)
+        self._finish_report_load(tab)
+        self.assertEqual(tab.canvas.progress.state, "stopped")
+        old = tab.canvas.progress
+        pending = Future()
+        pending.set_running_or_notify_cancel()
+        with patch("src.gui.patrol_tab._REPORT_POOL.submit", return_value=pending):
+            tab._select()
+        folder = self._write_report(self.plan, "20261220-130000-second", completed_segments=[1, 2])
+        task = tab.task
+        task.progress = replace(load_report(folder), plan=self.plan)
+        tab._sync()
+        self.assertEqual(tab.canvas.progress.report, folder)
+        pending.set_result(old)
+
+        def start(task, *args, **kwargs):
+            task.running = True
+
+        with patch("src.gui.patrol_tab.start_single_route", side_effect=start):
+            tab.run_button.click()
+        self.assertIsNone(tab.canvas.progress)
+        task.running = False
+        tab._sync()
+        self.assertEqual(tab.canvas.progress.report, folder)
+        with patch.object(tab, "_open") as opened:
+            tab.reports.click()
+            opened.assert_called_once_with(folder)
+
+    def test_report_lookup_runs_off_thread_and_discards_results_after_edit(self):
+        self._write_report(self.plan, "20261220-120000-report")
+        gui = get_ident()
+        started, release = Event(), Event()
+
+        def lookup(*args, **kwargs):
+            self.assertNotEqual(get_ident(), gui)
+            started.set()
+            self.assertTrue(release.wait(5))
+            return latest_report(*args, **kwargs)
+
+        with patch("src.gui.patrol_tab.latest_report", side_effect=lookup):
+            try:
+                tab = self._show_patrol(self.plan)
+                self.assertTrue(started.wait(5))
+                pending = tab._report_future
+                tab._save(0, name="Edited")
+            finally:
+                release.set()
+            self.assertIsNotNone(pending.result(timeout=5))
+        tab._sync()
+        self.assertIsNone(tab.report)
+        self.assertIsNone(tab.canvas.progress)
 
     def test_patrol_tab_subroute_management_and_live_progress_switch(self):
         app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
