@@ -184,6 +184,46 @@ class HomeProductionModule(_LangModuleBaseT):
     """(?:优先高品质食材|优先高星(?:级)?食材)"""
 
 
+class KiboHutModule(_LangModuleBaseT):
+    """kibo_hut — OCR 语言节点（值取自 zh_CN）"""
+
+    all_huts: str
+    """所有小屋"""
+
+    shiny: str
+    """异色"""
+
+    star_color: re.Pattern[str]
+    """星彩|早彩"""
+
+    flash: str
+    """闪光"""
+
+    confirm: str
+    """确认"""
+
+    filtering: re.Pattern[str]
+    """奇波筛选中|筛选中"""
+
+    evolve_title: str
+    """奇波成长"""
+
+    evolve_confirm_body: re.Pattern[str]
+    """奇波成长不可逆转?[,，]?确认要继续吗[?？]?"""
+
+    click_continue: str
+    """点击继续"""
+
+    click_end: str
+    """点击结束"""
+
+    hut_controls: re.Pattern[str]
+    """移动奇波|整理小屋|放生|奇波小屋"""
+
+    filter_heading: re.Pattern[str]
+    """筛选范围|特殊奇波类型"""
+
+
 class KiboPairModule(_LangModuleBaseT):
     """kibo_pair — OCR 语言节点（值取自 zh_CN）"""
 
@@ -437,6 +477,7 @@ class _LangAccessorTyped:
     example: ExampleModule
     home_order: HomeOrderModule
     home_production: HomeProductionModule
+    kibo_hut: KiboHutModule
     kibo_pair: KiboPairModule
     login: LoginModule
     map_names: MapNamesModule
