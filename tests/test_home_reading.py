@@ -1,5 +1,4 @@
 import unittest
-
 from unittest.mock import Mock, patch
 
 from src.home.orders.board import OrderBoard
