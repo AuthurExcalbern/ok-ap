@@ -8,7 +8,7 @@ import cv2
 
 from src.data.page import page_home_order
 from src.home.planner import Order
-from src.home.reading import HomeReadError, clean, ratio, recognize
+from src.home.reading import HomeReadError, clean, ratio, recognize, zero_owned_totals
 from src.image.home_items import reference_frame
 from src.image.home_order_board import board_row
 from src.interaction.cloud_game import cloud_scroll_budget
@@ -161,6 +161,19 @@ class OrderBoard:
             ):
                 yield Order(item, amount[1])
                 continue
+            if not amount:
+                # The stock strip has no context-free parser: "0160" may be
+                # 0/160 or 0/60 with the slash read as 1. Resolve it only when
+                # exactly one candidate matches this card's tier and item icon.
+                candidates = [
+                    (item, total)
+                    for total in zero_owned_totals(text)
+                    if (item := card.identify(frame, total)) is not None
+                ]
+                if len(candidates) == 1:
+                    item, total = candidates[0]
+                    yield Order(item, total)
+                    continue
             raise HomeReadError(f"Unknown tier {card.tier} order at {card.x}, {card.y}: {text!r}")
 
     def scan(

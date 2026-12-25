@@ -28,6 +28,26 @@ def ratio(text):
     return None
 
 
+def zero_owned_totals(text: str) -> tuple[int, ...]:
+    """Possible totals when OCR drops the slash on an unmet ``0/N`` strip.
+
+    A missing slash can look like a leading ``1`` (``0/60`` was read as
+    ``0160``), so both interpretations are returned for the caller to
+    disambiguate against the card's tier and item icon. Never pick one here.
+    """
+    text = clean(text)
+    if not re.fullmatch(r"0(?:[1Il|]?[1-9]\d{0,3})", text):
+        return ()
+    totals = set()
+    if text[1:].isdigit():
+        totals.add(int(text[1:]))
+    if text[1] in "1Il|":
+        remainder = text[2:]
+        if remainder.isdigit() and not remainder.startswith("0"):
+            totals.add(int(remainder))
+    return tuple(sorted(totals))
+
+
 def recognize(task, strips):
     """The locations are known, so skip the text detector and batch the recognizer."""
     if not strips:
